@@ -1,0 +1,752 @@
+{
+  "trains": [
+    {
+      "train_no": "04327",
+      "name": "Delhi - Haridwar Special",
+      "category": "SPECIAL",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["THU", "FRI", "SAT"],
+      "origin_days": ["WED", "THU", "FRI"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "00:03"},
+        "MUD": {"dep": "00:18"},
+        "MDNR": {"arr": "00:30", "dep": "00:32"},
+        "MUZ": {"arr": "00:40"},
+        "MTC": {"arr": "00:54"}
+      }
+    },
+    {
+      "train_no": "18238",
+      "name": "Chhattisgarh Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "MTC": {"dep": "02:29"},
+        "MUZ": {"arr": "02:36"},
+        "MDNR": {"arr": "02:42", "dep": "02:44"},
+        "MUD": {"arr": "02:56"},
+        "GZB": {"arr": "03:20"}
+      }
+    },
+    {
+      "train_no": "54474",
+      "name": "Saharanpur - Old Delhi Passenger",
+      "category": "PASSENGER",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "05:52"},
+        "MUZ": {"arr": "06:04"},
+        "MDNR": {"arr": "06:13", "dep": "06:14"},
+        "MUD": {"arr": "06:25"},
+        "GZB": {"arr": "06:50"}
+      }
+    },
+    {
+      "train_no": "19031",
+      "name": "Yoga Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "05:58"},
+        "MUD": {"dep": "06:14"},
+        "MDNR": {"arr": "06:25", "dep": "06:27"},
+        "MUZ": {"arr": "06:36"},
+        "MTC": {"arr": "06:48"}
+      }
+    },
+    {
+      "train_no": "64558",
+      "name": "Saharanpur - Old Delhi MEMU",
+      "category": "MEMU",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "06:20"},
+        "MUZ": {"arr": "06:32"},
+        "MDNR": {"arr": "06:41", "dep": "06:42"},
+        "MUD": {"arr": "06:52"},
+        "GZB": {"arr": "07:15"}
+      }
+    },
+    {
+      "train_no": "14030",
+      "name": "Meerut Cantt - Sri Ganganagar Exp",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "06:52"},
+        "MUZ": {"arr": "07:03"},
+        "MDNR": {"arr": "07:13", "dep": "07:14"},
+        "MUD": {"arr": "07:28"},
+        "GZB": {"arr": "08:08"}
+      }
+    },
+    {
+      "train_no": "64560",
+      "name": "Saharanpur - Old Delhi MEMU",
+      "category": "MEMU",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "07:21"},
+        "MUZ": {"arr": "07:33"},
+        "MDNR": {"arr": "07:42", "dep": "07:43"},
+        "MUD": {"arr": "07:53"},
+        "GZB": {"arr": "08:16"}
+      }
+    },
+    {
+      "train_no": "14662",
+      "name": "Shalimar Malani Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "MTC": {"dep": "09:03"},
+        "MUZ": {"arr": "09:11"},
+        "MDNR": {"arr": "09:18", "dep": "09:20"},
+        "MUD": {"arr": "09:33"},
+        "GZB": {"arr": "10:01"}
+      }
+    },
+    {
+      "train_no": "64555",
+      "name": "Anand Vihar / GZB - Meerut MEMU",
+      "category": "MEMU",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "09:06"},
+        "MUD": {"dep": "09:23"},
+        "MDNR": {"arr": "09:35", "dep": "09:36"},
+        "MUZ": {"arr": "09:43"},
+        "MTC": {"arr": "09:58"}
+      }
+    },
+    {
+      "train_no": "14522",
+      "name": "Ambala - Delhi Intercity Exp",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "10:18"},
+        "MUZ": {"arr": "10:26"},
+        "MDNR": {"arr": "10:34", "dep": "10:35"},
+        "MUD": {"arr": "10:48"},
+        "GZB": {"arr": "11:20"}
+      }
+    },
+    {
+      "train_no": "14317",
+      "name": "Laxmibai Nagar - Rishikesh Exp",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["SUN", "MON"],
+      "origin_days": ["SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "10:25"},
+        "MUD": {"dep": "10:39"},
+        "MDNR": {"arr": "10:49", "dep": "10:51"},
+        "MUZ": {"arr": "10:59"},
+        "MTC": {"arr": "11:09"}
+      }
+    },
+    {
+      "train_no": "19566",
+      "name": "Uttaranchal Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["SUN"],
+      "origin_days": ["SUN"],
+      "journey_day": 1,
+      "frequency_note": "Weekly (Sun)",
+      "schedule": {
+        "MTC": {"dep": "11:02"},
+        "MUZ": {"arr": "11:10"},
+        "MDNR": {"arr": "11:17", "dep": "11:19"},
+        "MUD": {"arr": "11:31"},
+        "GZB": {"arr": "11:58"}
+      }
+    },
+    {
+      "train_no": "14682",
+      "name": "Jalandhar - Delhi Intercity Exp",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "11:23"},
+        "MUZ": {"arr": "11:31"},
+        "MDNR": {"arr": "11:39", "dep": "11:41"},
+        "MUD": {"arr": "11:53"},
+        "GZB": {"arr": "12:20"}
+      }
+    },
+    {
+      "train_no": "14304",
+      "name": "Haridwar - Delhi Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "12:43"},
+        "MUZ": {"arr": "12:51"},
+        "MDNR": {"arr": "12:59", "dep": "13:00"},
+        "MUD": {"arr": "13:12"},
+        "GZB": {"arr": "13:38"}
+      }
+    },
+    {
+      "train_no": "14332",
+      "name": "Kalka - Delhi Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "13:16"},
+        "MUZ": {"arr": "13:24"},
+        "MDNR": {"arr": "13:32", "dep": "13:33"},
+        "MUD": {"arr": "13:45"},
+        "GZB": {"arr": "14:12"}
+      }
+    },
+    {
+      "train_no": "14521",
+      "name": "Delhi - Ambala Intercity Exp",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "13:57"},
+        "MUD": {"dep": "14:11"},
+        "MDNR": {"arr": "14:21", "dep": "14:23"},
+        "MUZ": {"arr": "14:31"},
+        "MTC": {"arr": "14:41"}
+      }
+    },
+    {
+      "train_no": "64559",
+      "name": "Old Delhi - Saharanpur MEMU",
+      "category": "MEMU",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "14:30"},
+        "MUD": {"dep": "14:47"},
+        "MDNR": {"arr": "14:59", "dep": "15:00"},
+        "MUZ": {"arr": "15:07"},
+        "MTC": {"arr": "15:23"}
+      }
+    },
+    {
+      "train_no": "14681",
+      "name": "Delhi - Jalandhar Intercity Exp",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "15:15"},
+        "MUD": {"dep": "15:29"},
+        "MDNR": {"arr": "15:39", "dep": "15:41"},
+        "MUZ": {"arr": "15:49"},
+        "MTC": {"arr": "15:58"}
+      }
+    },
+    {
+      "train_no": "64556",
+      "name": "Meerut City - Ghaziabad MEMU",
+      "category": "MEMU",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "16:25"},
+        "MUZ": {"arr": "16:36"},
+        "MDNR": {"arr": "16:45", "dep": "16:46"},
+        "MUD": {"arr": "16:53"},
+        "GZB": {"arr": "17:35"}
+      }
+    },
+    {
+      "train_no": "64557",
+      "name": "Delhi - Saharanpur MEMU",
+      "category": "MEMU",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "17:15"},
+        "MUD": {"dep": "17:32"},
+        "MDNR": {"arr": "17:44", "dep": "17:45"},
+        "MUZ": {"arr": "17:51"},
+        "MTC": {"arr": "18:07"}
+      }
+    },
+    {
+      "train_no": "14661",
+      "name": "Shalimar Malani Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "17:58"},
+        "MUD": {"dep": "18:13"},
+        "MDNR": {"arr": "18:23", "dep": "18:25"},
+        "MUZ": {"arr": "18:33"},
+        "MTC": {"arr": "18:45"}
+      }
+    },
+    {
+      "train_no": "14303",
+      "name": "Delhi - Haridwar Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "18:30"},
+        "MUD": {"dep": "18:44"},
+        "MDNR": {"arr": "18:54", "dep": "18:55"},
+        "MUZ": {"arr": "19:03"},
+        "MTC": {"arr": "19:15"}
+      }
+    },
+    {
+      "train_no": "19032",
+      "name": "Yoga Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "19:25"},
+        "MUZ": {"arr": "19:35"},
+        "MDNR": {"arr": "19:43", "dep": "19:45"},
+        "MUD": {"arr": "20:05"},
+        "GZB": {"arr": "20:56"}
+      }
+    },
+    {
+      "train_no": "54473",
+      "name": "Delhi - Saharanpur Passenger",
+      "category": "PASSENGER",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "19:50"},
+        "MUD": {"dep": "20:07"},
+        "MDNR": {"arr": "20:20", "dep": "20:21"},
+        "MUZ": {"arr": "20:28"},
+        "MTC": {"arr": "20:45"}
+      }
+    },
+    {
+      "train_no": "18237",
+      "name": "Chhattisgarh Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": true,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "20:46"},
+        "MUD": {"dep": "21:03"},
+        "MDNR": {"arr": "21:15", "dep": "21:17"},
+        "MUZ": {"arr": "21:25"},
+        "MTC": {"arr": "21:35"}
+      }
+    },
+    {
+      "train_no": "12401",
+      "name": "Kota - Dehradun AC Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "00:28"},
+        "MTC": {"arr": "01:04"}
+      }
+    },
+    {
+      "train_no": "12904",
+      "name": "Golden Temple Mail",
+      "category": "SF",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "MTC": {"dep": "02:00"},
+        "GZB": {"arr": "02:50"}
+      }
+    },
+    {
+      "train_no": "12402",
+      "name": "Dehradun - Kota AC Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "MTC": {"dep": "02:55"},
+        "GZB": {"arr": "03:47"}
+      }
+    },
+    {
+      "train_no": "19019",
+      "name": "Bandra - Dehradun Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "03:28"},
+        "MTC": {"arr": "04:02"}
+      }
+    },
+    {
+      "train_no": "22659",
+      "name": "Kochuveli - Rishikesh SF Exp",
+      "category": "SF",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["SUN"],
+      "origin_days": ["FRI"],
+      "journey_day": 3,
+      "schedule": {
+        "GZB": {"dep": "06:48"},
+        "MTC": {"arr": "07:46"}
+      }
+    },
+    {
+      "train_no": "12017",
+      "name": "New Delhi - Dehradun Shatabdi",
+      "category": "SHATABDI",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "07:29"},
+        "MTC": {"arr": "08:01"}
+      }
+    },
+    {
+      "train_no": "12056",
+      "name": "Dehradun - New Delhi Jan Shatabdi",
+      "category": "JAN_SHATABDI",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "09:23"},
+        "GZB": {"arr": "10:16"}
+      }
+    },
+    {
+      "train_no": "12911",
+      "name": "Valsad - Haridwar Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["WED"],
+      "origin_days": ["TUE"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "09:26"},
+        "MTC": {"arr": "10:02"}
+      }
+    },
+    {
+      "train_no": "18478",
+      "name": "Kalinga Utkal Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "10:04"},
+        "GZB": {"arr": "10:59"}
+      }
+    },
+    {
+      "train_no": "20411",
+      "name": "Delhi - Saharanpur MEMU SF",
+      "category": "MEMU",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "10:18"},
+        "MTC": {"arr": "10:56"}
+      }
+    },
+    {
+      "train_no": "14309",
+      "name": "Ujjaini / Indore - Rishikesh Exp",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["THU", "FRI"],
+      "origin_days": ["WED", "THU"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "10:25"},
+        "MTC": {"arr": "11:09"}
+      }
+    },
+    {
+      "train_no": "22458",
+      "name": "Dehradun - Anand Vihar Vande Bharat",
+      "category": "VANDE_BHARAT",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "10:39"},
+        "GZB": {"arr": "11:25"}
+      }
+    },
+    {
+      "train_no": "19565",
+      "name": "Okha - Dehradun Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["SAT"],
+      "origin_days": ["FRI"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "11:15"},
+        "MTC": {"arr": "12:00"}
+      }
+    },
+    {
+      "train_no": "14310",
+      "name": "Rishikesh - Indore/LMNR Exp",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["TUE", "WED"],
+      "origin_days": ["TUE", "WED"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "11:30"},
+        "GZB": {"arr": "12:46"}
+      }
+    },
+    {
+      "train_no": "20494",
+      "name": "Chandigarh - Madurai SF Exp",
+      "category": "SF",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "FRI"],
+      "origin_days": ["MON", "FRI"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "12:15"},
+        "GZB": {"arr": "13:04"}
+      }
+    },
+    {
+      "train_no": "19325",
+      "name": "Indore - Amritsar Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["WED", "SAT"],
+      "origin_days": ["TUE", "FRI"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "12:20"},
+        "MTC": {"arr": "13:02"}
+      }
+    },
+    {
+      "train_no": "18477",
+      "name": "Kalinga Utkal Express",
+      "category": "EXPRESS",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 3,
+      "schedule": {
+        "GZB": {"dep": "14:10"},
+        "MTC": {"arr": "14:52"}
+      }
+    },
+    {
+      "train_no": "12903",
+      "name": "Golden Temple Mail",
+      "category": "SF",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 2,
+      "schedule": {
+        "GZB": {"dep": "14:45"},
+        "MTC": {"arr": "15:25"}
+      }
+    },
+    {
+      "train_no": "12055",
+      "name": "New Delhi - Dehradun Jan Shatabdi",
+      "category": "JAN_SHATABDI",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "15:55"},
+        "MTC": {"arr": "16:37"}
+      }
+    },
+    {
+      "train_no": "19020",
+      "name": "Haridwar - Bandra Express",
+      "category": "EXPRESS",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "17:02"},
+        "GZB": {"arr": "18:00"}
+      }
+    },
+    {
+      "train_no": "22457",
+      "name": "Anand Vihar - Dehradun Vande Bharat",
+      "category": "VANDE_BHARAT",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "GZB": {"dep": "18:02"},
+        "MTC": {"arr": "18:36"}
+      }
+    },
+    {
+      "train_no": "12018",
+      "name": "Dehradun - New Delhi Shatabdi",
+      "category": "SHATABDI",
+      "direction": "SOUTH",
+      "halts_at_mdnr": false,
+      "days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "origin_days": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
+      "journey_day": 1,
+      "schedule": {
+        "MTC": {"dep": "21:22"},
+        "GZB": {"arr": "22:02"}
+      }
+    },
+    {
+      "train_no": "20493",
+      "name": "Madurai - Chandigarh SF Exp",
+      "category": "SF",
+      "direction": "NORTH",
+      "halts_at_mdnr": false,
+      "days": ["TUE", "FRI"],
+      "origin_days": ["SUN", "WED"],
+      "journey_day": 3,
+      "schedule": {
+        "GZB": {"dep": "22:26"},
+        "MTC": {"arr": "23:04"}
+      }
+    }
+  ]
+}

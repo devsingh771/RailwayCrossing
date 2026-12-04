@@ -1,0 +1,52 @@
+{
+  "corridor_id": "GZB-MTC",
+  "name": "Ghaziabad - Modinagar - Meerut City (Northern Railway)",
+  "total_distance_km": 48.0,
+  "stations": [
+    {
+      "code": "GZB",
+      "name": "Ghaziabad Junction",
+      "lat": 28.6505,
+      "lon": 77.4318,
+      "km_from_gzb": 0.0,
+      "role": "anchor_south"
+    },
+    {
+      "code": "MUD",
+      "name": "Muradnagar",
+      "lat": 28.7597,
+      "lon": 77.5075,
+      "km_from_gzb": 17.0,
+      "role": "flanking_south"
+    },
+    {
+      "code": "MDNR",
+      "name": "Modinagar",
+      "lat": 28.8285,
+      "lon": 77.5722,
+      "km_from_gzb": 27.0,
+      "role": "city_center"
+    },
+    {
+      "code": "MUZ",
+      "name": "Mohiuddinpur",
+      "lat": 28.898,
+      "lon": 77.612,
+      "km_from_gzb": 35.0,
+      "role": "flanking_north"
+    },
+    {
+      "code": "MTC",
+      "name": "Meerut City Junction",
+      "lat": 28.9787,
+      "lon": 77.6755,
+      "km_from_gzb": 48.0,
+      "role": "anchor_north"
+    }
+  ],
+  "excluded_routes": {
+    "rrts_stations": ["Modinagar South", "Modinagar North", "Muradnagar RRTS", "Meerut South"],
+    "via_hapur_trains": ["14511", "14512", "14163", "14164"],
+    "reason": "RRTS runs on an elevated viaduct with zero level crossings; Hapur-routed trains bypass Modinagar."
+  }
+}

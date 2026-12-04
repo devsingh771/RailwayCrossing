@@ -1,0 +1,279 @@
+"""End-to-end tests for FastAPI endpoints (confirming single fatak & no vote endpoint)."""
+
+from fastapi.testclient import TestClient
+
+from backend.main import app
+
+client = TestClient(app)
+
+
+def test_health_and_single_crossing_endpoint() -> None:
+    assert client.get("/health").status_code == 200
+    crossings = client.get("/api/crossings").json()
+    assert len(crossings) == 1
+    assert crossings[0]["id"] == "modinagar-fatak-main"
+    assert abs(crossings[0]["lat"] - 28.830938) < 1e-6
+    assert abs(crossings[0]["lon"] - 77.574246) < 1e-6
+
+
+def test_status_endpoint_with_simulation_and_delay() -> None:
+    resp = client.get(
+        "/api/crossings/modinagar-fatak-main/status",
+        params={"sim_time": "2026-12-03T09:18:00+05:30"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["state"] == "CLOSED"
+    assert body["active_block"] is not None
+
+    # Inject +20 min delay on 14662 -> at 09:18 gate should now be CLEAR_OPEN
+    resp_delayed = client.get(
+        "/api/crossings/modinagar-fatak-main/status",
+        params={
+            "sim_time": "2026-12-03T09:18:00+05:30",
+            "delay_json": '{"14662": 20}',
+        },
+    )
+    assert resp_delayed.status_code == 200
+    assert resp_delayed.json()["state"] == "CLEAR_OPEN"
+
+
+def test_no_vote_route_exists() -> None:
+    resp = client.post("/api/crossings/modinagar-fatak-main/vote", json={"vote": "CLOSED"})
+    assert resp.status_code == 404
+
+
+def test_dashboard_single_snapshot_endpoint() -> None:
+    resp = client.get(
+        "/api/crossings/modinagar-fatak-main/dashboard",
+        params={"sim_time": "2026-12-03T09:18:00+05:30"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["corridor"]["corridor_id"] == "GZB-MTC"
+    assert body["status"]["state"] == "CLOSED"
+    assert len(body["corridor_trains"]) > 0
+    assert body["road_traffic"]["status"] == "DEEP_RED"
+    assert body["road_traffic"]["label"] == "Deep Red Traffic"
+
+
+def test_traffic_endpoint_simulator_and_live_header() -> None:
+    sim_resp = client.get(
+        "/api/crossings/modinagar-fatak-main/traffic",
+        params={"sim_time": "2026-12-03T09:00:00+05:30", "mode": "simulator"},
+    )
+    assert sim_resp.status_code == 200
+    assert sim_resp.json()["status"] == "GREEN"
+    assert sim_resp.json()["label"] == "Green Traffic"
+
+    from unittest.mock import MagicMock, patch
+    from tests.test_traffic import _build_traffic_mvt_pbf
+    from backend.data_loader import get_primary_crossing
+    from backend.traffic.mvt_decoder import lat_lon_to_tile
+
+    crossing = get_primary_crossing()
+    tx, ty = lat_lon_to_tile(crossing.lat, crossing.lon, 14)
+    pbf = _build_traffic_mvt_pbf(
+        14,
+        tx,
+        ty,
+        features_spec=[
+            (
+                {"relative_speed": 0.62, "road_category": "tertiary", "road_closure": False},
+                [(crossing.lat, crossing.lon - 0.0003), (crossing.lat, crossing.lon + 0.0003)],
+            )
+        ],
+    )
+    mock_resp = MagicMock()
+    mock_resp.content = pbf
+    mock_resp.raise_for_status = MagicMock()
+    with patch("backend.traffic.tomtom_client.requests.get", return_value=mock_resp) as mock_get:
+        live_resp = client.get(
+            "/api/crossings/modinagar-fatak-main/traffic",
+            params={"mode": "live_api", "traffic_provider": "tomtom", "force_refresh": "true"},
+            headers={"X-TomTom-API-Key": "header-tomtom-key"},
+        )
+    assert live_resp.status_code == 200
+    body = live_resp.json()
+    assert body["status"] == "YELLOW"
+    assert body["label"] == "Yellow Traffic"
+    assert mock_get.call_args.kwargs["params"]["key"] == "header-tomtom-key"
+
+    from tests.test_traffic import _encode_polyline
+
+    poly = _encode_polyline([(28.8316, 77.5732), (28.83094, 77.57425), (28.8297, 77.5752)])
+    g_resp = MagicMock()
+    g_resp.json.return_value = {
+        "routes": [
+            {
+                "duration": "68s",
+                "staticDuration": "40s",
+                "distanceMeters": 295,
+                "polyline": {"encodedPolyline": poly},
+                "travelAdvisory": {
+                    "speedReadingIntervals": [
+                        {"startPolylinePointIndex": 0, "endPolylinePointIndex": 2, "speed": "TRAFFIC_JAM"}
+                    ]
+                },
+            }
+        ]
+    }
+    g_resp.raise_for_status = MagicMock()
+    with patch("backend.traffic.google_routes_client.requests.post", return_value=g_resp) as mock_post:
+        google_api_resp = client.get(
+            "/api/crossings/modinagar-fatak-main/traffic",
+            params={"mode": "live_api", "traffic_provider": "google", "force_refresh": "true"},
+            headers={"X-Google-Maps-API-Key": "header-google-key"},
+        )
+    assert google_api_resp.status_code == 200
+    g_body = google_api_resp.json()
+    assert g_body["status"] == "RED"
+    assert g_body["duration_sec"] == 68
+    assert g_body["static_duration_sec"] == 40
+    assert mock_post.call_args.kwargs["headers"]["X-Goog-Api-Key"] == "header-google-key"
+
+
+def test_traffic_endpoint_never_calls_irctc_and_dashboard_force_refresh_respects_traffic_cache(
+    tmp_path,
+) -> None:
+    from unittest.mock import MagicMock, patch
+    from tests.test_traffic import _encode_polyline
+    import backend.main as main_mod
+    import frontend.app as app_mod
+
+    # 1. Verify FastAPI and Streamlit share the exact same singleton providers
+    assert app_mod._LIVE_PROVIDER is main_mod._live_provider
+    assert app_mod._GOOGLE_TRAFFIC_PROVIDER is main_mod._google_traffic_provider
+    assert app_mod._TRAFFIC_PROVIDER is main_mod._traffic_provider
+
+    poly = _encode_polyline([(28.8316, 77.5732), (28.83094, 77.57425), (28.8297, 77.5752)])
+    g_resp = MagicMock()
+    g_resp.json.return_value = {
+        "routes": [
+            {
+                "duration": "50s",
+                "staticDuration": "40s",
+                "distanceMeters": 292,
+                "polyline": {"encodedPolyline": poly},
+                "travelAdvisory": {
+                    "speedReadingIntervals": [
+                        {"startPolylinePointIndex": 0, "endPolylinePointIndex": 2, "speed": "SLOW"}
+                    ]
+                },
+            }
+        ]
+    }
+    g_resp.raise_for_status = MagicMock()
+
+    orig_persist = main_mod._google_traffic_provider.persist_path
+    orig_cached = main_mod._google_traffic_provider._cached
+    main_mod._google_traffic_provider.persist_path = tmp_path / "traffic_cache.json"
+    main_mod._google_traffic_provider._cached = None
+    main_mod._google_traffic_provider._persist_mtime = 0.0
+    try:
+        # 2. /traffic in live_api mode must NEVER trigger irctc.dev requests
+        with (
+            patch("backend.telemetry.live_api.requests.get") as mock_irctc_get,
+            patch("backend.traffic.google_routes_client.requests.post", return_value=g_resp) as mock_google_post,
+        ):
+            t_resp = client.get(
+                "/api/crossings/modinagar-fatak-main/traffic",
+                params={"mode": "live_api", "traffic_provider": "google", "sim_time": "2026-12-03T11:00:00+05:30"},
+                headers={"X-Google-Maps-API-Key": "header-google-key"},
+            )
+        assert t_resp.status_code == 200
+        assert mock_irctc_get.call_count == 0
+        assert mock_google_post.call_count == 2  # Bidirectional W->E and E->W
+
+        # 3. /dashboard?force_refresh=true without force_traffic_refresh respects traffic cache
+        irctc_resp = MagicMock()
+        irctc_resp.status_code = 200
+        irctc_resp.json.return_value = {
+            "success": True,
+            "data": {"trainNumber": "14682", "delay": {"currentDelayMin": 5}},
+        }
+        with (
+            patch("backend.telemetry.live_api.requests.get", return_value=irctc_resp),
+            patch("backend.traffic.google_routes_client.requests.post", return_value=g_resp) as mock_google_post_2,
+        ):
+            d_resp = client.get(
+                "/api/crossings/modinagar-fatak-main/dashboard",
+                params={
+                    "mode": "live_api",
+                    "traffic_provider": "google",
+                    "sim_time": "2026-12-03T11:00:00+05:30",
+                    "force_refresh": "true",
+                },
+                headers={
+                    "X-IRCTC-API-Key": "test-irctc-key",
+                    "X-Google-Maps-API-Key": "header-google-key",
+                },
+            )
+        assert d_resp.status_code == 200
+        assert mock_google_post_2.call_count == 0
+        assert "Cached" in d_resp.json()["road_traffic"]["source"]
+
+        # 4. /dashboard?force_refresh=true&force_traffic_refresh=true (Refresh Now button) refreshes Google too
+        with (
+            patch("backend.telemetry.live_api.requests.get", return_value=irctc_resp),
+            patch("backend.traffic.google_routes_client.requests.post", return_value=g_resp) as mock_google_post_3,
+        ):
+            d_resp_2 = client.get(
+                "/api/crossings/modinagar-fatak-main/dashboard",
+                params={
+                    "mode": "live_api",
+                    "traffic_provider": "google",
+                    "sim_time": "2026-12-03T11:00:00+05:30",
+                    "force_refresh": "true",
+                    "force_traffic_refresh": "true",
+                },
+                headers={
+                    "X-IRCTC-API-Key": "test-irctc-key",
+                    "X-Google-Maps-API-Key": "header-google-key",
+                },
+            )
+        assert d_resp_2.status_code == 200
+        assert mock_google_post_3.call_count == 2
+        assert "Live" in d_resp_2.json()["road_traffic"]["source"]
+    finally:
+        main_mod._google_traffic_provider.persist_path = orig_persist
+        main_mod._google_traffic_provider._cached = orig_cached
+
+
+def test_next_state_transition_dt_covers_all_states() -> None:
+    from datetime import datetime, timedelta
+    from backend.config import CLOSING_SOON_WINDOW_SEC, IST
+    from backend.data_loader import get_primary_crossing
+    from backend.engine.state_machine import evaluate_crossing_state
+    from backend.telemetry.simulator import SimulatorTelemetryProvider
+    from frontend.app import _next_state_transition_dt
+
+    crossing = get_primary_crossing()
+    sim = SimulatorTelemetryProvider()
+
+    # 1. CLEAR_OPEN (09:00 on Thu before 14662 closes ~09:09:30) -> wakes 1s after T_close - 5m (CLOSING_SOON)
+    now_clear = datetime(2026, 12, 3, 9, 0, tzinfo=IST)
+    runs, src, age = sim.get_corridor_trains(now=now_clear)
+    st_clear = evaluate_crossing_state(crossing, runs, now_clear, src, age)
+    assert st_clear.state.value == "CLEAR_OPEN"
+    wake_clear = _next_state_transition_dt(st_clear)
+    assert wake_clear == st_clear.next_block.start - timedelta(seconds=CLOSING_SOON_WINDOW_SEC - 1)
+
+    # 2. CLOSING_SOON (09:06 on Thu) -> wakes 1s after close_start (CLOSED)
+    now_soon = datetime(2026, 12, 3, 9, 6, tzinfo=IST)
+    runs_s, src_s, age_s = sim.get_corridor_trains(now=now_soon)
+    st_soon = evaluate_crossing_state(crossing, runs_s, now_soon, src_s, age_s)
+    assert st_soon.state.value == "CLOSING_SOON"
+    wake_soon = _next_state_transition_dt(st_soon)
+    assert wake_soon == st_soon.next_change_at + timedelta(seconds=1)
+    # Evaluating backend at wake_soon must actually yield CLOSED
+    runs_c, src_c, age_c = sim.get_corridor_trains(now=wake_soon)
+    st_closed = evaluate_crossing_state(crossing, runs_c, wake_soon, src_c, age_c)
+    assert st_closed.state.value == "CLOSED"
+
+    # 3. CLOSED -> wakes 1s after active_block.end (OPENED_RECENTLY)
+    wake_open = _next_state_transition_dt(st_closed)
+    assert wake_open == st_closed.active_block.end + timedelta(seconds=1)
+    runs_o, src_o, age_o = sim.get_corridor_trains(now=wake_open)
+    st_opened = evaluate_crossing_state(crossing, runs_o, wake_open, src_o, age_o)
+    assert st_opened.state.value == "OPENED_RECENTLY"

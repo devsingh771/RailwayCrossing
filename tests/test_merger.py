@@ -1,0 +1,135 @@
+"""Tests for double-track interval merging and peak-hour cluster handling."""
+
+from datetime import datetime
+
+from backend.config import IST
+from backend.data_loader import get_primary_crossing
+from backend.engine.interval_merger import merge_closure_windows
+from backend.engine.state_machine import evaluate_crossing_state
+from backend.models import ClosureWindow, ConfidenceLevel, CrossingState, Direction
+from backend.telemetry.simulator import SimulatorTelemetryProvider
+
+
+def test_merge_overlapping_and_close_windows() -> None:
+    t0 = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    w1 = ClosureWindow(
+        train_no="14662",
+        train_name="Shalimar Malani Express",
+        category="EXPRESS",
+        direction=Direction.SOUTH,
+        halts_at_mdnr=True,
+        delay_min=0,
+        eta_crossing=datetime(2026, 12, 3, 9, 17, 30, tzinfo=IST),
+        close_start=datetime(2026, 12, 3, 9, 14, tzinfo=IST),
+        close_end=datetime(2026, 12, 3, 9, 18, 40, tzinfo=IST),
+        tier="TIER_1_FLANKING",
+        confidence=ConfidenceLevel.HIGH,
+    )
+    # Second train closes 60 seconds after w1 ends -> <= 90s gap -> should merge
+    w2 = ClosureWindow(
+        train_no="12056",
+        train_name="Jan Shatabdi",
+        category="JAN_SHATABDI",
+        direction=Direction.SOUTH,
+        halts_at_mdnr=False,
+        delay_min=0,
+        eta_crossing=datetime(2026, 12, 3, 9, 23, 10, tzinfo=IST),
+        close_start=datetime(2026, 12, 3, 9, 19, 40, tzinfo=IST),
+        close_end=datetime(2026, 12, 3, 9, 24, 10, tzinfo=IST),
+        tier="TIER_2_ANCHOR",
+        confidence=ConfidenceLevel.MEDIUM,
+    )
+    # Third train is 15 minutes later -> separate block
+    w3 = ClosureWindow(
+        train_no="64555",
+        train_name="GZB-MTC MEMU",
+        category="MEMU",
+        direction=Direction.NORTH,
+        halts_at_mdnr=True,
+        delay_min=0,
+        eta_crossing=datetime(2026, 12, 3, 9, 36, 30, tzinfo=IST),
+        close_start=datetime(2026, 12, 3, 9, 32, 0, tzinfo=IST),
+        close_end=datetime(2026, 12, 3, 9, 37, 30, tzinfo=IST),
+        tier="TIER_1_FLANKING",
+        confidence=ConfidenceLevel.HIGH,
+    )
+
+    blocks = merge_closure_windows([w3, w1, w2], merge_gap_sec=90)
+    assert len(blocks) == 2
+    assert blocks[0].is_merged_cluster is True
+    assert blocks[0].train_count == 2
+    assert [t.train_no for t in blocks[0].trains] == ["14662", "12056"]
+    assert blocks[1].is_merged_cluster is False
+    assert blocks[1].start > t0
+
+
+def test_morning_peak_cluster_state_transitions() -> None:
+    crossing = get_primary_crossing()
+    sim = SimulatorTelemetryProvider()
+
+    # 10:34 AM (Thursday) — 14522 halting at MDNR (10:34-10:35)
+    now_closed = datetime(2026, 12, 3, 10, 34, tzinfo=IST)
+    runs, src, age = sim.get_corridor_trains(now=now_closed)
+    status = evaluate_crossing_state(crossing, runs, now_closed, src, age)
+    assert status.state == CrossingState.CLOSED
+    assert status.active_block is not None
+    assert any(t.train_no == "14522" for t in status.active_block.trains)
+
+    # 09:06 AM — 3.5 min before 14662 closes gate (~09:09:30 with 8-min lead) -> CLOSING_SOON
+    now_soon = datetime(2026, 12, 3, 9, 6, tzinfo=IST)
+    runs_soon, src, age = sim.get_corridor_trains(now=now_soon)
+    status_soon = evaluate_crossing_state(crossing, runs_soon, now_soon, src, age)
+    assert status_soon.state == CrossingState.CLOSING_SOON
+    assert status_soon.countdown_sec is not None and status_soon.countdown_sec <= 300
+
+
+def test_stale_telemetry_returns_unknown() -> None:
+    crossing = get_primary_crossing()
+    now = datetime(2026, 12, 3, 9, 18, tzinfo=IST)
+    status = evaluate_crossing_state(
+        crossing=crossing,
+        trains=[],
+        now=now,
+        telemetry_source="live_api (unreachable)",
+        telemetry_age_sec=999,
+    )
+    assert status.state == CrossingState.UNKNOWN
+
+
+def test_opened_recently_then_clear_open_and_override() -> None:
+    crossing = get_primary_crossing()
+    sim = SimulatorTelemetryProvider()
+
+    # 14304 (Southbound) clears fatak ~12:59:35, next train 14332 is at 13:32 ->
+    # at 13:02:00 (~2.5 min after close_end) state is OPENED_RECENTLY
+    now_recent = datetime(2026, 12, 3, 13, 2, tzinfo=IST)
+    runs_recent, src, age = sim.get_corridor_trains(now=now_recent)
+    status_recent = evaluate_crossing_state(crossing, runs_recent, now_recent, src, age)
+    assert status_recent.state == CrossingState.OPENED_RECENTLY
+    assert "Next closure at " in status_recent.summary
+    assert "14332" in status_recent.summary and "Kalka" in status_recent.summary
+
+    # At 13:12:00 (>10 min after 14304 cleared) state transitions to CLEAR_OPEN
+    now_clear = datetime(2026, 12, 3, 13, 12, tzinfo=IST)
+    runs_clear, src, age = sim.get_corridor_trains(now=now_clear)
+    status_clear = evaluate_crossing_state(crossing, runs_clear, now_clear, src, age)
+    assert status_clear.state == CrossingState.CLEAR_OPEN
+
+    # 19031 clears ~06:28:40, but 64558 closes at ~06:37:00 ->
+    # at 06:32:00 (within 5 min of 06:37:00), CLOSING_SOON automatically overrides OPENED_RECENTLY
+    now_override = datetime(2026, 12, 3, 6, 32, tzinfo=IST)
+    runs_ov, src, age = sim.get_corridor_trains(now=now_override)
+    status_ov = evaluate_crossing_state(crossing, runs_ov, now_override, src, age)
+    assert status_ov.state == CrossingState.CLOSING_SOON
+
+
+def test_clear_open_and_closing_soon_round_minutes_consistently() -> None:
+    crossing = get_primary_crossing()
+    sim = SimulatorTelemetryProvider()
+    # 14332 closes at 13:23:30 on Thu (ETA 13:31:30 - 8m); at 13:14:35 remaining is 8m 55s -> ceil = 9 min
+    now = datetime(2026, 12, 3, 13, 14, 35, tzinfo=IST)
+    runs, src, age = sim.get_corridor_trains(now=now)
+    st = evaluate_crossing_state(crossing, runs, now, src, age)
+    assert st.state == CrossingState.CLEAR_OPEN
+    expected_min = (st.countdown_sec + 59) // 60
+    assert f"in ~{expected_min} min" in st.summary

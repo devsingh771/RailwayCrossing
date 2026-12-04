@@ -1,0 +1,18 @@
+{
+  "crossings": [
+    {
+      "id": "modinagar-fatak-main",
+      "name": "Modinagar Railway Crossing (Phatak)",
+      "lat": 28.830938,
+      "lon": 77.574246,
+      "km_from_gzb": 27.34,
+      "alpha_gzb_to_mtc": 0.5696,
+      "nearest_station": "MDNR",
+      "offset_from_mdnr_km": 0.34,
+      "t_pre_sec": 480,
+      "t_post_sec": 35,
+      "is_active": true,
+      "notes": "Single active level crossing monitored at (28.830938, 77.574246), ~340 m north of Modinagar (MDNR) platform."
+    }
+  ]
+}
