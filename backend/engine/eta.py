@@ -7,7 +7,9 @@ from datetime import datetime, timedelta
 from backend.config import (
     CLEARANCE_SEC_BY_CATEGORY,
     DEFAULT_CLEARANCE_SEC,
+    DEFAULT_NONSTOP_MAX_CORRIDOR_MIN,
     MDNR_TO_FATAK_OFFSET_SEC,
+    NONSTOP_MAX_CORRIDOR_MIN_BY_CATEGORY,
 )
 from backend.models import ClosureWindow, ConfidenceLevel, Crossing, Direction, TrainRun
 
@@ -31,6 +33,29 @@ def compute_closure_window(
 
     st = train.station_times
     mdnr = st.get("MDNR")
+
+    if train.eta_crossing_override is not None:
+        eta = train.eta_crossing_override
+        tier = "TIER_1_FLANKING" if train.halts_at_mdnr else "TIER_2_ANCHOR"
+        confidence = ConfidenceLevel.HIGH if train.halts_at_mdnr else ConfidenceLevel.MEDIUM
+        return ClosureWindow(
+            train_no=train.train_no,
+            train_name=train.name,
+            category=train.category,
+            direction=train.direction,
+            halts_at_mdnr=train.halts_at_mdnr,
+            delay_min=train.delay_min,
+            eta_crossing=eta,
+            close_start=eta - t_pre,
+            close_end=eta + t_post,
+            tier=tier,
+            confidence=confidence,
+            has_live_anchor=train.has_live_anchor,
+            api_updated_at=train.api_updated_at,
+            ntes_last_updated=train.ntes_last_updated,
+            last_checked_at=train.last_checked_at,
+            current_location_label=train.current_location_label,
+        )
 
     if train.halts_at_mdnr and mdnr:
         t_arr = mdnr.get("arr") or mdnr.get("dep")
@@ -63,6 +88,10 @@ def compute_closure_window(
             tier="TIER_1_FLANKING",
             confidence=confidence,
             has_live_anchor=train.has_live_anchor,
+            api_updated_at=train.api_updated_at,
+            ntes_last_updated=train.ntes_last_updated,
+            last_checked_at=train.last_checked_at,
+            current_location_label=train.current_location_label,
         )
 
     # Tier 2: Non-stopping express/superfast interpolated between GZB and MTC anchors
@@ -71,15 +100,21 @@ def compute_closure_window(
     if not t_gzb or not t_mtc:
         return None
 
+    max_corridor_min = NONSTOP_MAX_CORRIDOR_MIN_BY_CATEGORY.get(
+        train.category, DEFAULT_NONSTOP_MAX_CORRIDOR_MIN
+    )
+    max_corridor_dur = timedelta(minutes=max_corridor_min)
     alpha = crossing.alpha_gzb_to_mtc
     if train.direction == Direction.NORTH:
-        run_duration = t_mtc - t_gzb
-        eta = t_gzb + run_duration * alpha
+        raw_duration = t_mtc - t_gzb
+        effective_duration = min(raw_duration, max_corridor_dur)
+        eta = t_gzb + effective_duration * alpha
     else:
-        run_duration = t_gzb - t_mtc
-        eta = t_mtc + run_duration * (1.0 - alpha)
+        raw_duration = t_gzb - t_mtc
+        effective_duration = min(raw_duration, max_corridor_dur)
+        eta = t_mtc + effective_duration * (1.0 - alpha)
 
-    if run_duration.total_seconds() <= 0:
+    if raw_duration.total_seconds() <= 0:
         return None
 
     confidence = ConfidenceLevel.MEDIUM if train.has_live_anchor else ConfidenceLevel.LOW
@@ -96,4 +131,8 @@ def compute_closure_window(
         tier="TIER_2_ANCHOR",
         confidence=confidence,
         has_live_anchor=train.has_live_anchor,
+        api_updated_at=train.api_updated_at,
+        ntes_last_updated=train.ntes_last_updated,
+        last_checked_at=train.last_checked_at,
+        current_location_label=train.current_location_label,
     )

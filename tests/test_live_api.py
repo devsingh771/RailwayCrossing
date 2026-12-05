@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from backend.config import IST
 from backend.data_loader import get_primary_crossing
+from backend.engine.eta import compute_closure_window
 from backend.engine.state_machine import evaluate_crossing_state
 from backend.main import app
 from backend.models import CrossingState, Direction
@@ -46,9 +47,9 @@ def test_zero_calls_outside_direction_lead_windows() -> None:
         assert age == 0
 
 
-def test_southbound_15m_lead_with_final_6m_check_and_stop() -> None:
-    """Rule 3: Southbound halting 14662 (ETA ~09:17:30) triggers at T-15m (09:03),
-    waits when on-time (<3m diff), runs one final check at T-6m (09:12), then stops calling."""
+def test_southbound_20m_lead_with_final_11m_check_and_stop() -> None:
+    """Rule 3: Southbound halting 14662 (ETA ~09:17:30) triggers at T-20m (08:58),
+    waits when on-time (delay <= 3m & <3m diff), runs one final check at T-11m (09:07), then stops calling."""
     provider = LiveApiTelemetryProvider(api_key="test-key-123", api_delay_lag_min=0)
     called_trains: list[str] = []
 
@@ -58,23 +59,24 @@ def test_southbound_15m_lead_with_final_6m_check_and_stop() -> None:
         return _mock_response({"success": True, "data": {"trainNo": t_no, "delay": {"currentDelayMin": 0}}})
 
     with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
-        # 09:00 -> >15m before 14662 (09:17:30) -> 0 calls for 14662
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 0, tzinfo=IST))
+        # 08:55 -> >20m before 14662 (09:17:30) -> 0 calls for 14662
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 55, tzinfo=IST))
         assert "14662" not in called_trains
 
-        # 09:03 -> within 15m lead for 14662 -> Check 1 fires (delay=0 < 3m -> locked until T-6m)
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 3, tzinfo=IST))
+        # 08:58 -> within 20m lead for 14662 -> Check 1 fires (delay=0 <= 3m -> locked until T-11m)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 58, tzinfo=IST))
         assert called_trains.count("14662") == 1
 
-        # 09:08 -> waiting for T-6m -> still only 1 call
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 8, tzinfo=IST))
+        # 09:05 -> waiting for T-11m (09:06:30) -> still only 1 call
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 5, tzinfo=IST))
         assert called_trains.count("14662") == 1
 
-        # 09:12 -> T-6m final confirmation check fires (Call #2)
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 12, tzinfo=IST))
+        # 09:07 -> T-11m final confirmation check fires (Call #2, before T-8m gate close!)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 7, tzinfo=IST))
         assert called_trains.count("14662") == 2
 
-        # 09:15 & 09:20 -> stopped hitting API for 14662 forever after
+        # 09:12, 09:15 & 09:20 -> stopped hitting API for 14662 forever after
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 12, tzinfo=IST))
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 15, tzinfo=IST))
         runs, src, age = provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 20, tzinfo=IST))
         assert called_trains.count("14662") == 2
@@ -86,10 +88,10 @@ def test_southbound_15m_lead_with_final_6m_check_and_stop() -> None:
 
 def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
     """Rule 1: Non-stopping Shatabdi 12017 (scheduled pass ~07:47) delayed +25m -> 08:12:
-    Check 1 at 07:28 (+25m) -> waits until 07:53 (08:12 - 20m) -> Check 2 (+26m, diff=1m<3m) ->
-    final check at 08:08 (T-6m) -> stops calling, and remembers +26m delay through closure & OPENED_RECENTLY."""
+    Check 1 at 07:28 (+25m) -> 0 calls before scheduled_ETA - 10m (07:35) -> rechecks at 07:40 (sched-10m) ->
+    rechecks at 07:53 (updated_ETA - 20m, +26m) -> final check at 08:02 (T-11m) -> stops calling."""
     provider = LiveApiTelemetryProvider(api_key="test-key-123", api_delay_lag_min=0)
-    delay_by_call = [25, 26, 26]
+    delay_by_call = [25, 25, 26, 26]
     calls_12017: list[datetime] = []
 
     def _side_effect(url: str, **kwargs):
@@ -105,29 +107,37 @@ def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 28, tzinfo=IST))
         assert len(calls_12017) == 1
 
-        # 07:45 -> before updated_ETA - 20m (07:52) -> 0 new calls
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 45, tzinfo=IST))
+        # 07:35 -> before scheduled_ETA - 10m (07:37) and before updated_ETA - 20m -> 0 new calls
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 35, tzinfo=IST))
         assert len(calls_12017) == 1
 
-        # 07:53 -> updated_ETA - 20m reached -> Call #2 returns +26m (diff=1m < 3m -> stable!)
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 53, tzinfo=IST))
+        # 07:40 -> scheduled_ETA - 10m reached (late train delay>3m) -> Call #2 fires to check catch-up
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 40, tzinfo=IST))
         assert len(calls_12017) == 2
 
-        # 08:08 -> T-6m final check fires (Call #3)
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 8, tzinfo=IST))
+        # 07:45 -> already checked past scheduled_ETA - 10m, before updated_ETA - 20m (07:52) -> 0 new calls
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 45, tzinfo=IST))
+        assert len(calls_12017) == 2
+
+        # 07:53 -> updated_ETA - 20m reached -> Call #3 returns +26m
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 53, tzinfo=IST))
         assert len(calls_12017) == 3
+
+        # 08:03 -> T-11m final check fires (Call #4, 08:13:13 - 11m = 08:02:13)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 3, tzinfo=IST))
+        assert len(calls_12017) == 4
 
         # 08:13 -> 0 new calls, and +26m delay still keeps gate CLOSED right now!
         t_closed = datetime(2026, 12, 3, 8, 13, tzinfo=IST)
         runs, src, age = provider.get_corridor_trains(now=t_closed)
-        assert len(calls_12017) == 3
+        assert len(calls_12017) == 4
         st_closed = evaluate_crossing_state(get_primary_crossing(), runs, t_closed, src, age)
         assert st_closed.state == CrossingState.CLOSED
 
         # 08:16 -> gate cleared (~08:14) -> OPENED_RECENTLY
         t_recent = datetime(2026, 12, 3, 8, 16, tzinfo=IST)
         runs_r, src_r, age_r = provider.get_corridor_trains(now=t_recent)
-        assert len(calls_12017) == 3
+        assert len(calls_12017) == 4
         st_recent = evaluate_crossing_state(get_primary_crossing(), runs_r, t_recent, src_r, age_r)
         assert st_recent.state == CrossingState.OPENED_RECENTLY
 
@@ -173,7 +183,7 @@ def test_force_refresh_checks_single_closest_train_only() -> None:
         assert age == 0
         assert "14682" in src
         t14682 = next(r for r in runs if r.train_no == "14682")
-        assert t14682.delay_min == 11  # 5 min API delay + 6 min API update lag offset
+        assert t14682.delay_min == 5  # Zero default API update lag offset
 
 
 def test_no_live_data_404_does_not_mark_feed_unknown() -> None:
@@ -325,23 +335,23 @@ def test_date_scoped_delay_and_persistence(tmp_path) -> None:
         "backend.telemetry.live_api.requests.get",
         return_value=_mock_response({"success": True, "data": {"trainNo": "18237", "delay": {"currentDelayMin": 90}}}),
     ):
-        # 18237 (21:15) on 2026-12-03 gets +90m delay + 6m API lag offset -> 96m
+        # 18237 (21:15) on 2026-12-03 gets exact +90m delay (0m API lag offset)
         runs, _, _ = p1.get_corridor_trains(now=datetime(2026, 12, 3, 21, 0, tzinfo=IST))
         r_dec3 = next(r for r in runs if r.train_no == "18237" and r.service_date == "2026-12-03")
-        assert r_dec3.delay_min == 96
+        assert r_dec3.delay_min == 90
 
-    # New provider instance loads persisted state and keeps +96m delay for 2026-12-03 with 0 HTTP calls,
+    # New provider instance loads persisted state and keeps +90m delay for 2026-12-03 with 0 HTTP calls,
     # while 2026-12-04's 18237 remains at 0m delay!
     p2 = LiveApiTelemetryProvider(api_key="test-key-123", persist_path=cache_file)
     with patch(
         "backend.telemetry.live_api.requests.get",
         return_value=_mock_response({"success": True, "data": {"trainNo": "12018", "delay": {"currentDelayMin": 0}}}),
     ) as mock_get:
-        runs2, _, _ = p2.get_corridor_trains(now=datetime(2026, 12, 3, 22, 10, tzinfo=IST))
+        runs2, _, _ = p2.get_corridor_trains(now=datetime(2026, 12, 3, 21, 4, tzinfo=IST))
         called_urls = [c.args[0] for c in mock_get.call_args_list]
         assert all(not u.endswith("/18237") for u in called_urls)
         r_dec3_loaded = next(r for r in runs2 if r.train_no == "18237" and r.service_date == "2026-12-03")
-        assert r_dec3_loaded.delay_min == 96
+        assert r_dec3_loaded.delay_min == 90
 
         runs_next_day, _, _ = p2.get_corridor_trains(now=datetime(2026, 12, 4, 20, 30, tzinfo=IST))
         r_dec4 = next(r for r in runs_next_day if r.train_no == "18237" and r.service_date == "2026-12-04")
@@ -664,15 +674,13 @@ def test_startup_scan_cooldown_and_rate_limit_backoff() -> None:
         assert len(calls2) == count_after_429
 
 
-def test_api_delay_lag_applies_only_to_approaching_trains(tmp_path) -> None:
-    """Default +6m API lag shifts approaching live trains later, while skipping
-    yet-to-start and already-passed MDNR trains."""
+def test_api_delay_lag_defaults_to_zero_for_all_trains(tmp_path) -> None:
+    """Default API lag is 0m for both halting and non-stopping trains (and explicit lag still works)."""
     now = datetime(2026, 12, 4, 14, 46, 25, tzinfo=IST)
 
     def _side_effect(url: str, **kwargs):
         t_no = url.rsplit("/", 1)[-1]
         if t_no == "18477":
-            # Already passed MDNR -> stays at exact MDNR delay (10m), NO +6m lag
             return _mock_response(
                 {
                     "success": True,
@@ -684,7 +692,6 @@ def test_api_delay_lag_applies_only_to_approaching_trains(tmp_path) -> None:
                 }
             )
         if t_no == "64559":
-            # Yet to start -> uses exact overdue (51m), NO extra +6m
             return _mock_response(
                 {
                     "success": True,
@@ -696,7 +703,6 @@ def test_api_delay_lag_applies_only_to_approaching_trains(tmp_path) -> None:
                     },
                 }
             )
-        # Approaching moving train (14682 is SOUTH: MTC -> MUZ -> MDNR)
         return _mock_response(
             {
                 "success": True,
@@ -711,10 +717,10 @@ def test_api_delay_lag_applies_only_to_approaching_trains(tmp_path) -> None:
 
     provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "lag.json")
     with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
-        # 1) Approaching halting train (14682) gets 10 + 6 = 16m delay
+        # 1) Approaching halting train (14682) gets exact 10 + 0 = 10m delay
         runs_app, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 3, 11, 27, tzinfo=IST), force_refresh=True)
         r_14682 = next(r for r in runs_app if r.train_no == "14682")
-        assert r_14682.delay_min == 16
+        assert r_14682.delay_min == 10
 
         # 2) Approaching non-stop SOUTH train (12018 Shatabdi ~21:41) gets 10 + 0 = 10m delay
         runs_ns, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 3, 21, 25, tzinfo=IST))
@@ -765,3 +771,321 @@ def test_single_failed_poll_preserves_existing_live_trains_without_unknown(tmp_p
     st = evaluate_crossing_state(get_primary_crossing(), runs2, now_ok + timedelta(minutes=2), src2, age2)
     assert st.state.value != "UNKNOWN"
     assert st.countdown_sec is not None
+
+
+def test_flanking_mud_muz_actual_departure_computes_eta_for_stopping_and_nonstop(tmp_path) -> None:
+    """Once MUD (North) or MUZ (South) is passed, compute ETA Fatak from actual departure + fixed travel min."""
+    crossing = get_primary_crossing()
+    cache_file = tmp_path / "flanking_cache.json"
+
+    # 1) Southbound halting (14682) passed MUZ at 11:38 (currentDelayMin=10) -> ETA = 11:38 + 8m = 11:46
+    # 2) Southbound non-stop (14310, padded GZB schedule!) departed MUZ at 11:45 via currentLocation -> ETA = 11:45 + 7m = 11:52
+    # 3) Northbound halting (14521) passed MUD at 14:32 -> ETA = 14:32 + 10m = 14:42
+    # 4) Northbound non-stop (18477) passed MUD at 14:30 -> ETA = 14:30 + 7m = 14:37
+    def _side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "14682":
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "14682",
+                        "currentDelayMin": 10,
+                        "stops": [
+                            {"stationName": "Mohiuddinpur", "date": "03-Dec", "departs": "11:38", "delayMin": 10, "status": "passed"},
+                            {"stationName": "Modinagar", "status": "upcoming"},
+                        ],
+                    },
+                }
+            )
+        if t_no == "14310":
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "14310",
+                        "currentLocation": "Mohiuddinpur",
+                        "locationStatus": "departed from",
+                        "lastUpdated": "02 Dec 2026 11:45",
+                        "currentDelayMin": 5,
+                        "stops": [
+                            {"stationName": "Meerut City", "date": "02-Dec", "departs": "11:35", "delayMin": 5, "status": "passed"},
+                            {"stationName": "Mohiuddinpur", "date": "02-Dec", "departs": "11:45", "status": "current"},
+                        ],
+                    },
+                }
+            )
+        if t_no == "14521":
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "14521",
+                        "currentDelayMin": 20,
+                        "stops": [
+                            {"stationName": "Muradnagar", "date": "03-Dec", "departs": "14:32", "delayMin": 20, "status": "passed"},
+                            {"stationName": "Modinagar", "status": "upcoming"},
+                        ],
+                    },
+                }
+            )
+        if t_no == "18477":
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "18477",
+                        "currentLocation": "Muradnagar",
+                        "locationStatus": "departed from",
+                        "lastUpdated": "03 Dec 2026 14:30",
+                        "currentDelayMin": 5,
+                        "stops": [],
+                    },
+                }
+            )
+        return _mock_response({"success": True, "data": {"trainNumber": t_no, "currentDelayMin": 0}})
+
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # Southbound halting 14682
+        runs_s, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 3, 11, 39, tzinfo=IST), force_refresh=True)
+        r_14682 = next(r for r in runs_s if r.train_no == "14682")
+        w_14682 = compute_closure_window(r_14682, crossing)
+        assert w_14682 is not None
+        assert w_14682.eta_crossing == datetime(2026, 12, 3, 11, 46, tzinfo=IST)
+
+        # Southbound non-stop 14310 on Wed Dec 2 (must be 11:45 + 7m = 11:52, NOT padded ~12:07!)
+        runs_ns_s, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 2, 11, 46, tzinfo=IST))
+        r_14310 = next(r for r in runs_ns_s if r.train_no == "14310")
+        w_14310 = compute_closure_window(r_14310, crossing)
+        assert w_14310 is not None
+        assert w_14310.eta_crossing == datetime(2026, 12, 2, 11, 52, tzinfo=IST)
+
+        # Northbound halting 14521 (MUD 14:32 + 10m = 14:42) and non-stop 18477 (MUD 14:30 + 7m = 14:37)
+        runs_n, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 3, 14, 33, tzinfo=IST), startup_scan=True)
+        r_14521 = next(r for r in runs_n if r.train_no == "14521")
+        r_18477 = next(r for r in runs_n if r.train_no == "18477")
+        w_14521 = compute_closure_window(r_14521, crossing)
+        w_18477 = compute_closure_window(r_18477, crossing)
+        assert w_14521 is not None and w_14521.eta_crossing == datetime(2026, 12, 3, 14, 42, tzinfo=IST)
+        assert w_18477 is not None and w_18477.eta_crossing == datetime(2026, 12, 3, 14, 37, tzinfo=IST)
+
+    # Verify eta_override persists across provider reload with 0 HTTP calls
+    provider2 = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
+    with patch("backend.telemetry.live_api.requests.get") as mock_get:
+        runs_cached, _, _ = provider2.get_corridor_trains(now=datetime(2026, 12, 3, 14, 34, tzinfo=IST))
+        assert mock_get.call_count == 0
+        r_14521_c = next(r for r in runs_cached if r.train_no == "14521")
+        w_14521_c = compute_closure_window(r_14521_c, crossing)
+        assert w_14521_c is not None and w_14521_c.eta_crossing == datetime(2026, 12, 3, 14, 42, tzinfo=IST)
+
+
+def test_late_train_not_locked_early_and_rechecks_near_scheduled_eta_minus_10m() -> None:
+    """Late trains (delay > 3m) are not locked early even if two polls differ by < 3m,
+    re-check at scheduled_eta - 10m, and catch speedups before T-8m gate closure via T-11m check."""
+    provider = LiveApiTelemetryProvider(api_key="test-key-123")
+    # 14662 scheduled ETA ~09:17:30 -> T-15m = 09:02:30, sched-10m = 09:07:30
+    # Call 1 (09:03): +15m -> 09:32:30; Call 2 (09:08 at sched-10m): caught up to +4m -> 09:21:30
+    # Call 3 (09:11 at 09:21:30 - 11m): final check fires BEFORE 09:13:30 gate closure!
+    delays_14662 = [15, 4, 4]
+    calls_14662: list[datetime] = []
+
+    def _side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "14662":
+            d = delays_14662[min(len(calls_14662), len(delays_14662) - 1)]
+            calls_14662.append(datetime.now())
+            return _mock_response({"success": True, "data": {"trainNo": "14662", "delay": {"currentDelayMin": d}}})
+        return _mock_response({"success": True, "data": {"trainNo": t_no, "delay": {"currentDelayMin": 0}}})
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # 09:03 -> Call 1 (+15m -> 09:32:30); delay > 3m so NOT locked
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 3, tzinfo=IST))
+        assert len(calls_14662) == 1
+
+        # 09:08 -> scheduled_eta - 10m (09:07:30) reached -> Call 2 catches speedup (+4m -> 09:21:30)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 8, tzinfo=IST))
+        assert len(calls_14662) == 2
+
+        # 09:11 -> T-11m of updated ETA (09:21:30 - 11m = 09:10:30) -> Call 3 final check fires before gate close!
+        runs, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 11, tzinfo=IST))
+        assert len(calls_14662) == 3
+        r_14662 = next(r for r in runs if r.train_no == "14662")
+        assert r_14662.delay_min == 4
+
+        # 09:15 -> final_check_done=True -> 0 extra calls
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 15, tzinfo=IST))
+        assert len(calls_14662) == 3
+
+
+def test_late_train_5m_cooldown_and_reserved_18m_preclosure_check_catches_recovery() -> None:
+    """Late trains use a 5m cooldown while > 18m out and still get a separate reserved check at
+    T-18m (10m before gate close) even after hitting the 5-check limit, catching 10m speedups on time."""
+    # Part A: Verify 5m (300s) cooldown while > 18m before latest_eta
+    p_cd = LiveApiTelemetryProvider(api_key="test-key-123", south_halt_lead_min=30)
+    cd_calls: list[datetime] = []
+
+    def _cd_side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "14662":
+            cd_calls.append(datetime.now())
+            return _mock_response({"success": True, "data": {"trainNo": "14662", "delay": {"currentDelayMin": 20}}})
+        return _mock_response({"success": True, "data": {"trainNo": t_no, "delay": {"currentDelayMin": 0}}})
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_cd_side_effect):
+        # 09:08 -> Call 1 (+20m -> 09:37:30; T-18m = 09:19:30)
+        p_cd.get_corridor_trains(now=datetime(2026, 12, 3, 9, 8, tzinfo=IST))
+        assert len(cd_calls) == 1
+        # 09:11 (+3m, still < 09:19:30) -> skipped by 5m cooldown!
+        p_cd.get_corridor_trains(now=datetime(2026, 12, 3, 9, 11, tzinfo=IST))
+        assert len(cd_calls) == 1
+        # 09:13 (+5m, still < 09:19:30) -> 5m cooldown satisfied -> Call 2 fires!
+        p_cd.get_corridor_trains(now=datetime(2026, 12, 3, 9, 13, tzinfo=IST))
+        assert len(cd_calls) == 2
+
+    # Part B: Hits 5-check limit -> locked_until_final=True -> reserved T-18m check STILL fires outside limit!
+    provider = LiveApiTelemetryProvider(api_key="test-key-123", max_checks_per_train=5)
+    delays_14662 = [10, 20, 30, 40, 40, 30, 30]
+    calls_14662: list[datetime] = []
+
+    def _side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "14662":
+            d = delays_14662[min(len(calls_14662), len(delays_14662) - 1)]
+            calls_14662.append(datetime.now())
+            return _mock_response({"success": True, "data": {"trainNo": "14662", "delay": {"currentDelayMin": d}}})
+        return _mock_response({"success": True, "data": {"trainNo": t_no, "delay": {"currentDelayMin": 0}}})
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # Call 1 at 08:58 (T-20m of 09:17:30) -> +10m (09:27:30)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 58, tzinfo=IST))
+        assert len(calls_14662) == 1
+
+        # Call 2 at 09:08 (sched-10m) -> +20m (09:37:30)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 8, tzinfo=IST))
+        assert len(calls_14662) == 2
+
+        # Call 3 at 09:18 (09:37:30 - 20m = 09:17:30) -> +30m (09:47:30)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 18, tzinfo=IST))
+        assert len(calls_14662) == 3
+
+        # Call 4 at 09:28 (09:47:30 - 20m = 09:27:30) -> +40m (09:57:30)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 28, tzinfo=IST))
+        assert len(calls_14662) == 4
+
+        # Call 5 at 09:38 (09:57:30 - 20m = 09:37:30) -> +40m -> hits max_checks=5 -> locked_until_final=True
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 38, tzinfo=IST))
+        assert len(calls_14662) == 5
+
+        # Call 6 at 09:40 (>= 09:57:30 - 18m = 09:39:30): dedicated T-18m check fires outside 5-call limit!
+        runs, src, age = provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 40, tzinfo=IST))
+        assert len(calls_14662) == 6
+        r_14662 = next(r for r in runs if r.train_no == "14662")
+        assert r_14662.delay_min == 30
+        st = evaluate_crossing_state(get_primary_crossing(), runs, datetime(2026, 12, 3, 9, 40, tzinfo=IST), src, age)
+        assert st.state == CrossingState.CLOSED
+
+
+def test_nonstop_anchors_to_gzb_or_mtc_departure_when_mud_muz_omitted(tmp_path) -> None:
+    """When irctc.dev omits MUD/MUZ for non-stop trains, anchor to GZB (North) or MTC (South)
+    actual departure + category run time (~19-24m / ~15-18m), and refine if MUZ/MUD later passes."""
+    crossing = get_primary_crossing()
+
+    def _side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "14310":
+            # Southbound Express (no MUZ stop in payload): departed MTC at 11:35 -> 11:35 + 18m = 11:53
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "14310",
+                        "currentLocation": "Partapur",
+                        "locationStatus": "departed from",
+                        "currentDelayMin": 5,
+                        "stops": [
+                            {"stationName": "Meerut City", "date": "02-Dec", "departs": "11:35", "status": "passed"},
+                            {"stationName": "Ghaziabad", "date": "02-Dec", "arrives": "12:51", "status": "upcoming"},
+                        ],
+                    },
+                }
+            )
+        if t_no == "12017":
+            # Northbound Shatabdi (no MUD stop in payload): departed GZB at 07:35 -> 07:35 + 19m = 07:54
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "12017",
+                        "currentLocation": "Guldhar",
+                        "locationStatus": "crossed",
+                        "currentDelayMin": 6,
+                        "stops": [
+                            {"stationName": "Ghaziabad", "date": "03-Dec", "departs": "07:35", "status": "passed"},
+                            {"stationName": "Meerut City", "date": "03-Dec", "arrives": "08:07", "status": "upcoming"},
+                        ],
+                    },
+                }
+            )
+        return _mock_response({"success": True, "data": {"trainNumber": t_no, "currentDelayMin": 0}})
+
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "anchor.json")
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # 14310 on Wed Dec 2: MTC 11:35 + 18m = 11:53:00
+        runs_s, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 2, 11, 36, tzinfo=IST))
+        r_14310 = next(r for r in runs_s if r.train_no == "14310")
+        w_14310 = compute_closure_window(r_14310, crossing)
+        assert w_14310 is not None
+        assert w_14310.eta_crossing == datetime(2026, 12, 2, 11, 53, tzinfo=IST)
+
+        # 12017 on Thu Dec 3: GZB 07:35 + 19m = 07:54:00
+        runs_n, _, _ = provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 36, tzinfo=IST))
+        r_12017 = next(r for r in runs_n if r.train_no == "12017")
+        w_12017 = compute_closure_window(r_12017, crossing)
+        assert w_12017 is not None
+        assert w_12017.eta_crossing == datetime(2026, 12, 3, 7, 54, tzinfo=IST)
+
+
+def test_irctc_upstream_freshness_metadata_extracted_persisted_and_formatted(tmp_path) -> None:
+    """data.updatedAt (UTC -> IST) and data.lastUpdated (IST) + currentLocation are preserved and surfaced."""
+    import frontend.app as app_ui
+
+    cache_file = tmp_path / "freshness.json"
+    now = datetime(2026, 12, 6, 2, 25, tzinfo=IST)
+    payload = {
+        "success": True,
+        "data": {
+            "trainNumber": "18238",
+            "currentLocation": "Barara",
+            "locationStatus": "departed from",
+            "currentDelayMin": 29,
+            # 20:48:50 UTC == 02:18:50 IST (6m before 02:25 IST)
+            "updatedAt": "2026-12-05T20:48:50.391Z",
+            "lastUpdated": "06 Dec 2026 02:10",
+            "stops": [],
+        },
+    }
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
+    with patch("backend.telemetry.live_api.requests.get", return_value=_mock_response(payload)):
+        runs, src, age = provider.get_corridor_trains(now=now)
+
+    r_18238 = next(r for r in runs if r.train_no == "18238")
+    assert r_18238.api_updated_at == datetime(2026, 12, 6, 2, 18, 50, 391000, tzinfo=IST)
+    assert r_18238.ntes_last_updated == datetime(2026, 12, 6, 2, 10, tzinfo=IST)
+    assert r_18238.current_location_label == "departed from Barara"
+    assert r_18238.last_checked_at == now
+
+    # Persists across provider reload and formats cleanly for the UI banner
+    provider2 = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
+    with patch("backend.telemetry.live_api.requests.get") as mock_get:
+        runs2, src2, age2 = provider2.get_corridor_trains(now=now)
+        assert mock_get.call_count == 0
+    r_cached = next(r for r in runs2 if r.train_no == "18238")
+    assert r_cached.api_updated_at == datetime(2026, 12, 6, 2, 18, 50, 391000, tzinfo=IST)
+    assert r_cached.ntes_last_updated == datetime(2026, 12, 6, 2, 10, tzinfo=IST)
+
+    status = evaluate_crossing_state(get_primary_crossing(), runs2, now, src2, age2)
+    banner_txt = app_ui._pick_banner_freshness(status, runs2)
+    assert "API updated 6m ago (02:18 IST)" in banner_txt
+    assert "NTES updated 15m ago (02:10 IST)" in banner_txt
+    assert "departed from Barara" in banner_txt

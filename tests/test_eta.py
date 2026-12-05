@@ -87,3 +87,43 @@ def test_tier2_non_stopping_shatabdi_interpolation() -> None:
     assert win.tier == "TIER_2_ANCHOR"
     # 07:29 + 0.5696 * 32m ≈ 07:47:13
     assert datetime(2026, 12, 3, 7, 45, tzinfo=IST) <= win.eta_crossing <= datetime(2026, 12, 3, 7, 52, tzinfo=IST)
+
+
+def test_tier2_non_stopping_caps_terminal_padding() -> None:
+    """Southbound non-stop trains with heavy GZB arrival padding (e.g. 14310 76m, 22458 46m)
+    must use capped unpadded corridor run time instead of absorbing terminal padding into MDNR ETA."""
+    fatak = get_primary_crossing()
+
+    # 14310: MTC 11:30 -> GZB 12:46 (76m padded!). Capped EXPRESS = 42m -> 11:30 + 0.4304 * 42m ≈ 11:48:04
+    ujjaini_south = TrainRun(
+        train_no="14310",
+        name="Rishikesh - Indore/LMNR Exp",
+        category="EXPRESS",
+        direction=Direction.SOUTH,
+        halts_at_mdnr=False,
+        has_live_anchor=False,
+        station_times={
+            "MTC": {"dep": datetime(2026, 12, 2, 11, 30, tzinfo=IST)},
+            "GZB": {"arr": datetime(2026, 12, 2, 12, 46, tzinfo=IST)},
+        },
+    )
+    w_14310 = compute_closure_window(ujjaini_south, fatak)
+    assert w_14310 is not None
+    assert datetime(2026, 12, 2, 11, 47, tzinfo=IST) <= w_14310.eta_crossing <= datetime(2026, 12, 2, 11, 49, tzinfo=IST)
+
+    # 22458: MTC 10:39 -> GZB 11:25 (46m padded!). Capped VANDE_BHARAT = 34m -> 10:39 + 0.4304 * 34m ≈ 10:53:38
+    vb_south = TrainRun(
+        train_no="22458",
+        name="Dehradun - Anand Vihar Vande Bharat",
+        category="VANDE_BHARAT",
+        direction=Direction.SOUTH,
+        halts_at_mdnr=False,
+        has_live_anchor=False,
+        station_times={
+            "MTC": {"dep": datetime(2026, 12, 3, 10, 39, tzinfo=IST)},
+            "GZB": {"arr": datetime(2026, 12, 3, 11, 25, tzinfo=IST)},
+        },
+    )
+    w_22458 = compute_closure_window(vb_south, fatak)
+    assert w_22458 is not None
+    assert datetime(2026, 12, 3, 10, 52, tzinfo=IST) <= w_22458.eta_crossing <= datetime(2026, 12, 3, 10, 55, tzinfo=IST)

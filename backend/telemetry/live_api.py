@@ -15,17 +15,25 @@ from pathlib import Path
 import requests
 
 from backend.config import (
+    DEFAULT_NONSTOP_GZB_TO_FATAK_MIN,
+    DEFAULT_NONSTOP_MTC_TO_FATAK_MIN,
     IRCTC_API_BASE_URL,
     IRCTC_API_KEY,
+    LIVE_API_DELAY_LAG_MIN,
     LIVE_FINAL_CHECK_MIN,
     LIVE_MAX_CHECKS_PER_TRAIN,
+    LIVE_MUD_TO_FATAK_MIN,
+    LIVE_MUZ_TO_FATAK_MIN,
+    LIVE_NONSTOP_API_DELAY_LAG_MIN,
     LIVE_NONSTOP_LEAD_MIN,
+    LIVE_NONSTOP_MUD_TO_FATAK_MIN,
+    LIVE_NONSTOP_MUZ_TO_FATAK_MIN,
     LIVE_NORTH_HALT_LEAD_MIN,
     LIVE_SOUTH_HALT_LEAD_MIN,
     LIVE_STABILITY_DIFF_MIN,
     LIVE_STARTUP_LOOKBACK_MIN,
-    LIVE_API_DELAY_LAG_MIN,
-    LIVE_NONSTOP_API_DELAY_LAG_MIN,
+    NONSTOP_GZB_TO_FATAK_MIN_BY_CATEGORY,
+    NONSTOP_MTC_TO_FATAK_MIN_BY_CATEGORY,
 )
 from backend.data_loader import get_primary_crossing
 from backend.engine.eta import compute_closure_window
@@ -36,6 +44,8 @@ from backend.telemetry.base import TelemetryProvider
 from backend.telemetry.simulator import build_corridor_runs
 
 MIN_RECHECK_COOLDOWN_SEC = 180
+LATE_FAR_RECHECK_COOLDOWN_SEC = 300
+PRE_CLOSURE_CHECK_MIN = 18
 COLD_START_GRACE_MIN = 60
 ERROR_RETRY_COOLDOWN_SEC = 120
 STARTUP_SCAN_COOLDOWN_SEC = 120
@@ -241,6 +251,170 @@ def _parse_hhmm_on_date(raw_time: object, base_date: date, tzinfo) -> datetime |
     return datetime(base_date.year, base_date.month, base_date.day, hh, mm, tzinfo=tzinfo)
 
 
+def _parse_stop_date(raw_date: object, ref_date: date) -> date | None:
+    """Parse stop date like '05-Dec', '05 Dec', or '2026-12-05' relative to `ref_date`."""
+    if not isinstance(raw_date, str):
+        return None
+    text = raw_date.strip()
+    if not text:
+        return None
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError:
+            return None
+    for fmt in ("%d-%b-%Y", "%d %b %Y"):
+        sep = "-" if "-" in fmt else " "
+        best: tuple[int, date] | None = None
+        for yr in (ref_date.year - 1, ref_date.year, ref_date.year + 1):
+            try:
+                parsed = datetime.strptime(f"{text}{sep}{yr}", fmt).date()
+            except ValueError:
+                continue
+            diff = abs((parsed - ref_date).days)
+            if best is None or diff < best[0]:
+                best = (diff, parsed)
+        if best is not None:
+            return best[1]
+    return None
+
+
+def _parse_last_updated(raw_val: object, tzinfo) -> datetime | None:
+    """Parse irctc.dev `lastUpdated` (e.g. '05 Dec 2026 22:54' IST or ISO timestamp)."""
+    if not isinstance(raw_val, str):
+        return None
+    text = raw_val.strip()
+    if not text:
+        return None
+    for fmt in ("%d %b %Y %H:%M", "%d %B %Y %H:%M", "%d-%b-%Y %H:%M"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=tzinfo)
+        except ValueError:
+            continue
+    try:
+        iso = text.replace("Z", "+00:00") if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso)
+        return dt.astimezone(tzinfo) if dt.tzinfo else dt.replace(tzinfo=tzinfo)
+    except ValueError:
+        return None
+
+
+def _extract_station_departure(
+    payload: dict,
+    target_code: str,
+    now: datetime,
+    run: TrainRun | None = None,
+) -> datetime | None:
+    """Return actual departure datetime at `target_code` once passed/departed, else None."""
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        data = payload
+
+    stops = _extract_route_stops(data)
+    target_stop: dict | None = None
+    target_passed = False
+    for stop in stops:
+        if not isinstance(stop, dict):
+            continue
+        if _extract_station_code(stop) == target_code:
+            target_stop = stop
+            st_flag = str(stop.get("status") or "").strip().lower()
+            if st_flag in ("passed", "departed", "crossed"):
+                target_passed = True
+            break
+
+    curr_station = data.get("currentStation") or data.get("currentLocation")
+    curr_code = ""
+    loc_status = ""
+    if isinstance(curr_station, dict):
+        curr_code = _extract_station_code(curr_station)
+        loc_status = str(curr_station.get("locationStatus") or "").strip().lower()
+    elif isinstance(curr_station, str):
+        curr_code = _station_code_from_name(curr_station) or curr_station.strip().upper()
+        loc_status = str(data.get("locationStatus") or "").strip().lower()
+
+    if curr_code == target_code and (
+        "depart" in loc_status or "pass" in loc_status or "cross" in loc_status
+    ):
+        target_passed = True
+
+    if not target_passed:
+        return None
+
+    if target_stop is not None:
+        stop_date = _parse_stop_date(target_stop.get("date"), now.date())
+        for key in ("actualDeparture", "departs", "actualDep", "dep", "actualArrival", "arrives"):
+            raw_t = target_stop.get(key)
+            if not raw_t:
+                continue
+            if stop_date is not None:
+                parsed = _parse_hhmm_on_date(raw_t, stop_date, now.tzinfo)
+                if parsed is not None:
+                    return parsed
+            else:
+                candidates = [
+                    _parse_hhmm_on_date(raw_t, now.date() + timedelta(days=offset), now.tzinfo)
+                    for offset in (-1, 0, 1)
+                ]
+                valid = [c for c in candidates if c is not None]
+                if valid:
+                    return min(valid, key=lambda dt: abs((now - dt).total_seconds()))
+
+        if run is not None and target_code in run.station_times:
+            sched_dt = run.station_times[target_code].get("dep") or run.station_times[target_code].get("arr")
+            target_delay = _stop_delay([target_stop], target_code)
+            if sched_dt is not None and target_delay is not None:
+                return sched_dt + timedelta(minutes=target_delay)
+
+    if curr_code == target_code:
+        last_upd = _parse_last_updated(data.get("lastUpdated"), now.tzinfo)
+        if last_upd is not None:
+            return last_upd
+
+    return None
+
+
+def _extract_flanking_departure(
+    payload: dict,
+    direction: Direction | None,
+    now: datetime,
+    run: TrainRun | None = None,
+) -> datetime | None:
+    """Return actual departure datetime at MUD (North) or MUZ (South) once passed, else None."""
+    if direction is None:
+        return None
+    flanking_code = "MUD" if direction == Direction.NORTH else "MUZ"
+    return _extract_station_departure(payload, flanking_code, now, run=run)
+
+
+def _extract_freshness_metadata(
+    payload: dict,
+    tzinfo,
+) -> tuple[datetime | None, datetime | None, str | None]:
+    """Extract (api_updated_at, ntes_last_updated, current_location_label) from irctc.dev payload."""
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        data = payload
+
+    api_updated_at = _parse_last_updated(data.get("updatedAt"), tzinfo)
+    ntes_last_updated = _parse_last_updated(data.get("lastUpdated"), tzinfo)
+
+    curr_station = data.get("currentStation") or data.get("currentLocation")
+    loc_label: str | None = None
+    if isinstance(curr_station, dict):
+        stn_name = str(curr_station.get("stationName") or curr_station.get("stationCode") or "").strip()
+        loc_status = str(curr_station.get("locationStatus") or "").strip()
+        combined = f"{loc_status} {stn_name}".strip()
+        loc_label = combined or None
+    elif isinstance(curr_station, str):
+        stn_name = curr_station.strip()
+        loc_status = str(data.get("locationStatus") or "").strip()
+        combined = f"{loc_status} {stn_name}".strip()
+        loc_label = combined or None
+
+    return api_updated_at, ntes_last_updated, loc_label
+
+
 def _compute_yet_to_start_delay(
     payload: dict,
     origin_date: str | None,
@@ -367,10 +541,15 @@ class _TrainTrackerState:
     checks_done: int = 0
     locked_until_final: bool = False
     final_check_done: bool = False
+    pre_closure_check_done: bool = False
     excluded: bool = False
     no_live_data: bool = False
     last_checked_at: datetime | None = None
     last_error_at: datetime | None = None
+    eta_override: datetime | None = None
+    api_updated_at: datetime | None = None
+    ntes_last_updated: datetime | None = None
+    current_location_label: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -380,16 +559,24 @@ class _TrainTrackerState:
             "checks_done": self.checks_done,
             "locked_until_final": self.locked_until_final,
             "final_check_done": self.final_check_done,
+            "pre_closure_check_done": self.pre_closure_check_done,
             "excluded": self.excluded,
             "no_live_data": self.no_live_data,
             "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
             "last_error_at": self.last_error_at.isoformat() if self.last_error_at else None,
+            "eta_override": self.eta_override.isoformat() if self.eta_override else None,
+            "api_updated_at": self.api_updated_at.isoformat() if self.api_updated_at else None,
+            "ntes_last_updated": self.ntes_last_updated.isoformat() if self.ntes_last_updated else None,
+            "current_location_label": self.current_location_label,
         }
 
     @classmethod
     def from_dict(cls, raw: dict) -> "_TrainTrackerState":
         last_chk = raw.get("last_checked_at")
         last_err = raw.get("last_error_at")
+        eta_ovr = raw.get("eta_override")
+        api_upd = raw.get("api_updated_at")
+        ntes_upd = raw.get("ntes_last_updated")
         return cls(
             scheduled_eta=datetime.fromisoformat(raw["scheduled_eta"]),
             latest_eta=datetime.fromisoformat(raw["latest_eta"]),
@@ -397,10 +584,15 @@ class _TrainTrackerState:
             checks_done=int(raw.get("checks_done", 0)),
             locked_until_final=bool(raw.get("locked_until_final", False)),
             final_check_done=bool(raw.get("final_check_done", False)),
+            pre_closure_check_done=bool(raw.get("pre_closure_check_done", False)),
             excluded=bool(raw.get("excluded", False)),
             no_live_data=bool(raw.get("no_live_data", False)),
             last_checked_at=datetime.fromisoformat(last_chk) if last_chk else None,
             last_error_at=datetime.fromisoformat(last_err) if last_err else None,
+            eta_override=datetime.fromisoformat(eta_ovr) if eta_ovr else None,
+            api_updated_at=datetime.fromisoformat(api_upd) if api_upd else None,
+            ntes_last_updated=datetime.fromisoformat(ntes_upd) if ntes_upd else None,
+            current_location_label=raw.get("current_location_label"),
         )
 
 
@@ -409,9 +601,11 @@ class LiveApiTelemetryProvider(TelemetryProvider):
 
     Rules:
     - Non-stopping trains (either direction): check 20 min before ETA; repeat at updated_ETA - 20m
-      until consecutive ETAs differ by < 3 min, then do 1 last check at latest_ETA - 6m and stop.
-    - Halting at MDNR, Northbound (GZB -> MTC): 20 min lead + same stability & T-6m check.
-    - Halting at MDNR, Southbound (MTC -> GZB): 15 min lead + same stability & T-6m check.
+      until consecutive ETAs differ by < 3 min (when delay <= 3m), then do 1 last check at latest_ETA - 11m and stop.
+    - Halting at MDNR, Northbound (GZB -> MTC): 20 min lead + same stability & T-11m check.
+    - Halting at MDNR, Southbound (MTC -> GZB): 20 min lead + same stability & T-11m check.
+    - Late trains (delay > 3m) are not locked early, use a 5m cooldown while > 18m out,
+      re-check near scheduled_ETA - 10m, and reserve a dedicated check at latest_ETA - 18m.
     """
 
     def __init__(
@@ -427,6 +621,10 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         startup_lookback_min: int = LIVE_STARTUP_LOOKBACK_MIN,
         api_delay_lag_min: int = LIVE_API_DELAY_LAG_MIN,
         nonstop_api_delay_lag_min: int = LIVE_NONSTOP_API_DELAY_LAG_MIN,
+        mud_to_fatak_min: int = LIVE_MUD_TO_FATAK_MIN,
+        muz_to_fatak_min: int = LIVE_MUZ_TO_FATAK_MIN,
+        nonstop_mud_to_fatak_min: int = LIVE_NONSTOP_MUD_TO_FATAK_MIN,
+        nonstop_muz_to_fatak_min: int = LIVE_NONSTOP_MUZ_TO_FATAK_MIN,
         timeout_sec: int = 12,
         persist_path: Path | None = None,
     ) -> None:
@@ -441,6 +639,10 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.startup_lookback_min = startup_lookback_min
         self.api_delay_lag_min = max(0, int(api_delay_lag_min))
         self.nonstop_api_delay_lag_min = max(0, int(nonstop_api_delay_lag_min))
+        self.mud_to_fatak_min = max(1, int(mud_to_fatak_min))
+        self.muz_to_fatak_min = max(1, int(muz_to_fatak_min))
+        self.nonstop_mud_to_fatak_min = max(1, int(nonstop_mud_to_fatak_min))
+        self.nonstop_muz_to_fatak_min = max(1, int(nonstop_muz_to_fatak_min))
         self.timeout_sec = timeout_sec
         self.persist_path = persist_path
         self._persist_mtime: float = 0.0
@@ -542,16 +744,38 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             tracker.final_check_done = True
             return False
 
-        if tracker.locked_until_final:
-            return now >= tracker.latest_eta - timedelta(minutes=self.final_check_min)
+        pre_closure_at = tracker.latest_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
+        final_at = tracker.latest_eta - timedelta(minutes=self.final_check_min)
+        pre_closure_due = (
+            tracker.latest_delay_min > 3
+            and not tracker.pre_closure_check_done
+            and now >= pre_closure_at
+        )
 
+        if tracker.locked_until_final:
+            return pre_closure_due or now >= final_at
+
+        if pre_closure_due:
+            return True
+
+        sched_recheck_at = tracker.scheduled_eta - timedelta(minutes=10)
+        approaching_sched = (
+            tracker.latest_delay_min > 3
+            and now >= sched_recheck_at
+            and (tracker.last_checked_at is None or tracker.last_checked_at < sched_recheck_at)
+        )
         next_trigger = tracker.latest_eta - timedelta(minutes=lead_min)
-        if now < next_trigger:
+        if now < next_trigger and not approaching_sched:
             return False
 
         if tracker.last_checked_at is not None:
             elapsed = abs((now - tracker.last_checked_at).total_seconds())
-            if elapsed < MIN_RECHECK_COOLDOWN_SEC:
+            cooldown_sec = (
+                LATE_FAR_RECHECK_COOLDOWN_SEC
+                if tracker.latest_delay_min > 3 and now < pre_closure_at
+                else MIN_RECHECK_COOLDOWN_SEC
+            )
+            if elapsed < cooldown_sec:
                 return False
 
         return True
@@ -643,23 +867,66 @@ class LiveApiTelemetryProvider(TelemetryProvider):
 
         tracker.last_error_at = None
 
+        api_updated_at, ntes_last_updated, loc_label = _extract_freshness_metadata(payload, now.tzinfo)
+        if api_updated_at is not None:
+            tracker.api_updated_at = api_updated_at
+        if ntes_last_updated is not None:
+            tracker.ntes_last_updated = ntes_last_updated
+        if loc_label is not None:
+            tracker.current_location_label = loc_label
+
         delay_min, route_codes, passed_mdnr, reached_downstream = _extract_train_delay_and_route(
             payload,
             direction=run.direction,
             scheduled_eta=tracker.scheduled_eta,
         )
         yet_delay: int | None = None
+        flanking_dep_dt: datetime | None = None
+        anchor_dep_dt: datetime | None = None
         if not passed_mdnr and not reached_downstream:
             yet_delay = _compute_yet_to_start_delay(payload, run.origin_date, now, run=run)
             if yet_delay is not None:
                 delay_min = yet_delay if delay_min <= 0 else max(delay_min, yet_delay)
             else:
-                # Approaching live train: compensate API delay reporting lag (0 min for non-stop trains)
                 lag_min = self.api_delay_lag_min if run.halts_at_mdnr else self.nonstop_api_delay_lag_min
                 delay_min += lag_min
+                flanking_dep_dt = _extract_flanking_departure(
+                    payload,
+                    direction=run.direction,
+                    now=now,
+                    run=run,
+                )
+                if flanking_dep_dt is None and not run.halts_at_mdnr:
+                    anchor_code = "GZB" if run.direction == Direction.NORTH else "MTC"
+                    anchor_dep_dt = _extract_station_departure(
+                        payload,
+                        anchor_code,
+                        now=now,
+                        run=run,
+                    )
         tracker.excluded = is_excluded_train(run.train_no, route_stations=route_codes)
         prev_eta = tracker.latest_eta
-        new_eta = tracker.scheduled_eta + timedelta(minutes=delay_min)
+        if flanking_dep_dt is not None:
+            if run.direction == Direction.NORTH:
+                travel_min = self.mud_to_fatak_min if run.halts_at_mdnr else self.nonstop_mud_to_fatak_min
+            else:
+                travel_min = self.muz_to_fatak_min if run.halts_at_mdnr else self.nonstop_muz_to_fatak_min
+            new_eta = flanking_dep_dt + timedelta(minutes=travel_min)
+            tracker.eta_override = new_eta
+        elif anchor_dep_dt is not None:
+            if run.direction == Direction.NORTH:
+                anchor_travel = NONSTOP_GZB_TO_FATAK_MIN_BY_CATEGORY.get(
+                    run.category, DEFAULT_NONSTOP_GZB_TO_FATAK_MIN
+                )
+            else:
+                anchor_travel = NONSTOP_MTC_TO_FATAK_MIN_BY_CATEGORY.get(
+                    run.category, DEFAULT_NONSTOP_MTC_TO_FATAK_MIN
+                )
+            new_eta = anchor_dep_dt + timedelta(minutes=anchor_travel)
+            tracker.eta_override = new_eta
+        else:
+            tracker.eta_override = None
+            new_eta = tracker.scheduled_eta + timedelta(minutes=delay_min)
 
         # Physical sanity guard: if train already reached MUD/GZB (South) or MUZ/MTC (North),
         # it cleared MDNR at least ~12 min ago even if downstream currentDelayMin grew afterwards.
@@ -678,16 +945,22 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         tracker.latest_eta = new_eta
         tracker.checks_done += 1
         tracker.last_checked_at = now
+        tracker.pre_closure_check_done = now >= new_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
 
         diff_min = abs((new_eta - prev_eta).total_seconds()) / 60.0
-        # Evaluate T - 6m final completion strictly against the UPDATED live ETA (or passed status)
+        # Evaluate T - final_check_min (11m) completion strictly against the UPDATED live ETA (or passed status)
         if passed_mdnr or reached_downstream or now >= new_eta - timedelta(minutes=self.final_check_min):
             tracker.locked_until_final = True
             tracker.final_check_done = True
         elif yet_delay is not None:
             # Never lock a train that has not departed its origin yet; re-evaluate as delay grows
             tracker.locked_until_final = False
-        elif diff_min < self.stability_diff_min or tracker.checks_done >= self.max_checks_per_train:
+        elif tracker.checks_done >= self.max_checks_per_train:
+            tracker.locked_until_final = True
+        elif delay_min > 3:
+            # Late trains can recover schedule slack; keep checking until T - final_check_min
+            tracker.locked_until_final = False
+        elif diff_min < self.stability_diff_min:
             tracker.locked_until_final = True
 
         return "ok"
@@ -731,6 +1004,29 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 best = (rank, run, tracker, scoped_id)
 
         return (best[1], best[2], best[3]) if best is not None else None
+
+    @staticmethod
+    def _apply_tracker_overrides(
+        runs: list[TrainRun],
+        excluded_scoped_ids: set[str],
+        tracker_by_id: dict[str, _TrainTrackerState],
+    ) -> list[TrainRun]:
+        """Exclude cancelled/rerouted runs and attach ETA overrides + freshness metadata."""
+        filtered: list[TrainRun] = []
+        for run in runs:
+            sid = f"{run.service_date or ''}:{run.train_no}"
+            if sid in excluded_scoped_ids:
+                continue
+            tr = tracker_by_id.get(sid)
+            if tr is not None:
+                if tr.eta_override is not None:
+                    run.eta_crossing_override = tr.eta_override
+                run.api_updated_at = tr.api_updated_at
+                run.ntes_last_updated = tr.ntes_last_updated
+                run.last_checked_at = tr.last_checked_at
+                run.current_location_label = tr.current_location_label
+            filtered.append(run)
+        return filtered
 
     def get_corridor_trains(
         self,
@@ -844,6 +1140,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             known_delays: dict[str, int] = {}
             live_scoped_ids: set[str] = set()
             excluded_scoped_ids: set[str] = set()
+            tracker_by_id: dict[str, _TrainTrackerState] = {}
 
             for run, tracker, scoped_id in run_entries:
                 if tracker.excluded or tracker.no_live_data:
@@ -851,6 +1148,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 elif tracker.checks_done > 0:
                     known_delays[scoped_id] = tracker.latest_delay_min
                     live_scoped_ids.add(scoped_id)
+                    tracker_by_id[scoped_id] = tracker
 
         if attempted > 0 and not api_reachable:
             fallback_runs = build_corridor_runs(
@@ -860,12 +1158,9 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 live_train_nos=live_scoped_ids,
                 all_live=False,
             )
-            if excluded_scoped_ids:
-                fallback_runs = [
-                    r
-                    for r in fallback_runs
-                    if f"{r.service_date or ''}:{r.train_no}" not in excluded_scoped_ids
-                ]
+            fallback_runs = self._apply_tracker_overrides(
+                fallback_runs, excluded_scoped_ids, tracker_by_id
+            )
             detail = self.last_error or "unreachable or quota/key error"
             if live_scoped_ids:
                 return (
@@ -887,12 +1182,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             live_train_nos=live_scoped_ids,
             all_live=False,
         )
-        if excluded_scoped_ids:
-            runs = [
-                r
-                for r in runs
-                if f"{r.service_date or ''}:{r.train_no}" not in excluded_scoped_ids
-            ]
+        runs = self._apply_tracker_overrides(runs, excluded_scoped_ids, tracker_by_id)
 
         no_data_note = f"; no live run for {', '.join(no_data_trains)}" if no_data_trains else ""
         if force_refresh and closest_train_no:
@@ -918,6 +1208,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         known_delays: dict[str, int] = {}
         live_scoped_ids: set[str] = set()
         excluded_scoped_ids: set[str] = set()
+        tracker_by_id: dict[str, _TrainTrackerState] = {}
 
         with self._lock:
             self._sync_persisted_if_newer()
@@ -931,6 +1222,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     elif tracker.checks_done > 0:
                         known_delays[scoped_id] = tracker.latest_delay_min
                         live_scoped_ids.add(scoped_id)
+                        tracker_by_id[scoped_id] = tracker
 
         merged_delays = {**known_delays, **(delays or {})}
         runs = build_corridor_runs(
@@ -940,12 +1232,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             live_train_nos=live_scoped_ids,
             all_live=False,
         )
-        if excluded_scoped_ids:
-            runs = [
-                r
-                for r in runs
-                if f"{r.service_date or ''}:{r.train_no}" not in excluded_scoped_ids
-            ]
+        runs = self._apply_tracker_overrides(runs, excluded_scoped_ids, tracker_by_id)
         return evaluate_crossing_state(
             crossing=crossing,
             trains=runs,

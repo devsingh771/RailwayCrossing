@@ -49,6 +49,45 @@ CLEARANCE_SEC_BY_CATEGORY: dict[str, int] = {
 }
 DEFAULT_CLEARANCE_SEC = 30
 
+# Realistic max unpadded GZB <-> MTC corridor duration (minutes) for Tier 2 non-stop trains.
+# Prevents terminal arrival padding (e.g. 50-76m into GZB/MTC) from skewing Modinagar ETAs late.
+NONSTOP_MAX_CORRIDOR_MIN_BY_CATEGORY: dict[str, int] = {
+    "VANDE_BHARAT": 34,
+    "SHATABDI": 34,
+    "JAN_SHATABDI": 38,
+    "SF": 40,
+    "EXPRESS": 42,
+    "SPECIAL": 42,
+    "MEMU": 42,
+    "PASSENGER": 45,
+}
+DEFAULT_NONSTOP_MAX_CORRIDOR_MIN = 42
+
+# Anchor run times (minutes) for non-stop trains once GZB (North) or MTC (South) departure is confirmed
+NONSTOP_GZB_TO_FATAK_MIN_BY_CATEGORY: dict[str, int] = {
+    "VANDE_BHARAT": 19,
+    "SHATABDI": 19,
+    "JAN_SHATABDI": 22,
+    "SF": 23,
+    "EXPRESS": 24,
+    "SPECIAL": 24,
+    "MEMU": 24,
+    "PASSENGER": 25,
+}
+DEFAULT_NONSTOP_GZB_TO_FATAK_MIN = 24
+
+NONSTOP_MTC_TO_FATAK_MIN_BY_CATEGORY: dict[str, int] = {
+    "VANDE_BHARAT": 15,
+    "SHATABDI": 15,
+    "JAN_SHATABDI": 16,
+    "SF": 17,
+    "EXPRESS": 18,
+    "SPECIAL": 18,
+    "MEMU": 18,
+    "PASSENGER": 19,
+}
+DEFAULT_NONSTOP_MTC_TO_FATAK_MIN = 18
+
 # Seconds offset between MDNR platform and the fatak (28.830938, 77.574246, ~340m north of MDNR)
 MDNR_TO_FATAK_OFFSET_SEC = 30
 
@@ -59,13 +98,17 @@ IRCTC_API_BASE_URL = os.getenv("IRCTC_API_BASE_URL", "https://api.irctc.dev").rs
 LIVE_CACHE_TTL_SEC = int(os.getenv("LIVE_CACHE_TTL_SEC", "300"))
 LIVE_NONSTOP_LEAD_MIN = int(os.getenv("LIVE_NONSTOP_LEAD_MIN", "20"))
 LIVE_NORTH_HALT_LEAD_MIN = int(os.getenv("LIVE_NORTH_HALT_LEAD_MIN", "20"))
-LIVE_SOUTH_HALT_LEAD_MIN = int(os.getenv("LIVE_SOUTH_HALT_LEAD_MIN", "15"))
-LIVE_FINAL_CHECK_MIN = int(os.getenv("LIVE_FINAL_CHECK_MIN", "6"))
+LIVE_SOUTH_HALT_LEAD_MIN = int(os.getenv("LIVE_SOUTH_HALT_LEAD_MIN", "20"))
+LIVE_FINAL_CHECK_MIN = int(os.getenv("LIVE_FINAL_CHECK_MIN", "11"))
 LIVE_STABILITY_DIFF_MIN = int(os.getenv("LIVE_STABILITY_DIFF_MIN", "3"))
 LIVE_MAX_CHECKS_PER_TRAIN = int(os.getenv("LIVE_MAX_CHECKS_PER_TRAIN", "5"))
 LIVE_STARTUP_LOOKBACK_MIN = int(os.getenv("LIVE_STARTUP_LOOKBACK_MIN", "120"))
-LIVE_API_DELAY_LAG_MIN = int(os.getenv("LIVE_API_DELAY_LAG_MIN", "6"))  # Midpoint of 5-7 min API update lag (halting trains)
-LIVE_NONSTOP_API_DELAY_LAG_MIN = int(os.getenv("LIVE_NONSTOP_API_DELAY_LAG_MIN", "0"))  # Non-stop trains use 0 min API lag offset
+LIVE_API_DELAY_LAG_MIN = int(os.getenv("LIVE_API_DELAY_LAG_MIN", "0"))  # Replaced +6m blind lag with flanking MUD/MUZ departure anchor
+LIVE_NONSTOP_API_DELAY_LAG_MIN = int(os.getenv("LIVE_NONSTOP_API_DELAY_LAG_MIN", "0"))
+LIVE_MUD_TO_FATAK_MIN = int(os.getenv("LIVE_MUD_TO_FATAK_MIN", "10"))  # Halting Northbound: MUD (17.0 km) -> Fatak (27.34 km)
+LIVE_MUZ_TO_FATAK_MIN = int(os.getenv("LIVE_MUZ_TO_FATAK_MIN", "8"))  # Halting Southbound: MUZ (35.0 km) -> Fatak (27.34 km)
+LIVE_NONSTOP_MUD_TO_FATAK_MIN = int(os.getenv("LIVE_NONSTOP_MUD_TO_FATAK_MIN", "7"))  # Non-stop Northbound: MUD -> Fatak
+LIVE_NONSTOP_MUZ_TO_FATAK_MIN = int(os.getenv("LIVE_NONSTOP_MUZ_TO_FATAK_MIN", "7"))  # Non-stop Southbound: MUZ -> Fatak
 TRACKER_CACHE_PATH = BASE_DIR / ".tracker_cache.json"
 TRAFFIC_CACHE_PATH = BASE_DIR / ".traffic_cache.json"
 TOMTOM_CACHE_PATH = BASE_DIR / ".tomtom_cache.json"

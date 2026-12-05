@@ -556,6 +556,62 @@ def _get_master_chart_df() -> pd.DataFrame:
     return pd.DataFrame(chart_rows)
 
 
+def _format_age_label(dt: datetime | None, ref_dt: datetime) -> str:
+    """Format a timestamp's age relative to `ref_dt` as 'just now' or 'Xm ago (HH:MM)'."""
+    if dt is None:
+        return ""
+    age_sec = max(0, int((ref_dt - dt).total_seconds()))
+    if age_sec < 60:
+        ago = "just now"
+    elif age_sec < 3600:
+        ago = f"{age_sec // 60}m ago"
+    else:
+        ago = f"{age_sec // 3600}h {(age_sec % 3600) // 60}m ago"
+    return f"{ago} ({dt.strftime('%H:%M IST')})"
+
+
+def _format_freshness_summary(obj: object, ref_dt: datetime) -> str:
+    """Build concise freshness string from api_updated_at, ntes_last_updated, and last_checked_at."""
+    parts: list[str] = []
+    api_upd = getattr(obj, "api_updated_at", None)
+    ntes_upd = getattr(obj, "ntes_last_updated", None)
+    polled_at = getattr(obj, "last_checked_at", None)
+    if api_upd is not None:
+        parts.append(f"API updated {_format_age_label(api_upd, ref_dt)}")
+    if ntes_upd is not None:
+        parts.append(f"NTES updated {_format_age_label(ntes_upd, ref_dt)}")
+    if polled_at is not None:
+        parts.append(f"Polled {_format_age_label(polled_at, ref_dt)}")
+    return " · ".join(parts) if parts else "—"
+
+
+def _pick_banner_freshness(
+    status: CrossingStatusResponse,
+    runs: list[TrainRun],
+) -> str:
+    """Return upstream freshness summary for the primary live train (or freshest tracked train)."""
+    candidates: list[object] = []
+    for blk in ([status.active_block] if status.active_block else []) + status.upcoming_blocks:
+        for tr in blk.trains:
+            if getattr(tr, "has_live_anchor", False):
+                candidates.append(tr)
+    for r in runs:
+        if getattr(r, "has_live_anchor", False):
+            candidates.append(r)
+
+    for cand in candidates:
+        if any(
+            getattr(cand, attr, None) is not None
+            for attr in ("api_updated_at", "ntes_last_updated", "last_checked_at")
+        ):
+            summary = _format_freshness_summary(cand, status.evaluated_at)
+            t_no = getattr(cand, "train_no", "")
+            loc = getattr(cand, "current_location_label", None)
+            loc_note = f" — {loc}" if loc else ""
+            return f"Train {t_no}{loc_note}: {summary}"
+    return ""
+
+
 def _default_use_api() -> bool:
     """Default to FastAPI when BACKEND_URL is set or local uvicorn is reachable."""
     if RAW_BACKEND_URL:
@@ -640,7 +696,11 @@ def main() -> None:
     _render_live_timer_header(status, clock_mode)
     _render_fatak_traffic_card(road_traffic)
 
-    st.info(f"Telemetry: {status.telemetry_source} — {status.disclaimer}")
+    freshness_note = _pick_banner_freshness(status, runs) if mode == "live_api" else ""
+    if freshness_note:
+        st.info(f"Telemetry: {status.telemetry_source} | {freshness_note} — {status.disclaimer}")
+    else:
+        st.info(f"Telemetry: {status.telemetry_source} — {status.disclaimer}")
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
@@ -667,6 +727,8 @@ def main() -> None:
                         "Gate Closes": tr.close_start.strftime("%H:%M:%S"),
                         "Gate Opens": tr.close_end.strftime("%H:%M:%S"),
                         "Source": "Live (irctc.dev)" if getattr(tr, "has_live_anchor", False) else "Scheduled",
+                        "Live Location": getattr(tr, "current_location_label", None) or "—",
+                        "API / NTES Updated": _format_freshness_summary(tr, status.evaluated_at),
                         "Confidence": tr.confidence.value,
                     }
                 )
@@ -696,6 +758,8 @@ def main() -> None:
                 "ETA Fatak": eta_dt.strftime("%H:%M:%S") if eta_dt else "—",
                 "Km from GZB": r.current_km_from_gzb if r.current_km_from_gzb is not None else "—",
                 "Delay (m)": r.delay_min,
+                "Live Location": r.current_location_label or "—",
+                "NTES Updated": _format_age_label(r.ntes_last_updated, status.evaluated_at) or "—",
             }
             for _, r, eta_dt in active_with_eta
         ]

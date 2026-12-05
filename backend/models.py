@@ -106,6 +106,11 @@ class TrainRun(BaseModel):
     current_lon: Optional[float] = None
     corridor_status: str = "SCHEDULED"  # SCHEDULED, APPROACHING, ON_CORRIDOR, CLEARED
     has_live_anchor: bool = False
+    eta_crossing_override: Optional[datetime] = None
+    api_updated_at: Optional[datetime] = None
+    ntes_last_updated: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    current_location_label: Optional[str] = None
 
 
 class ClosureWindow(BaseModel):
@@ -121,6 +126,10 @@ class ClosureWindow(BaseModel):
     tier: str  # "TIER_1_FLANKING" or "TIER_2_ANCHOR"
     confidence: ConfidenceLevel
     has_live_anchor: bool = False
+    api_updated_at: Optional[datetime] = None
+    ntes_last_updated: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    current_location_label: Optional[str] = None
 
 
 class MergedClosureBlock(BaseModel):
