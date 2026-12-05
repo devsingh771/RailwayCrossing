@@ -758,8 +758,8 @@ def main() -> None:
                 "ETA Fatak": eta_dt.strftime("%H:%M:%S") if eta_dt else "—",
                 "Km from GZB": r.current_km_from_gzb if r.current_km_from_gzb is not None else "—",
                 "Delay (m)": r.delay_min,
-                "Live Location": r.current_location_label or "—",
-                "NTES Updated": _format_age_label(r.ntes_last_updated, status.evaluated_at) or "—",
+                "Live Location": getattr(r, "current_location_label", None) or "—",
+                "NTES Updated": _format_age_label(getattr(r, "ntes_last_updated", None), status.evaluated_at) or "—",
             }
             for _, r, eta_dt in active_with_eta
         ]

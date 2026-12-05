@@ -127,7 +127,7 @@ def test_traffic_endpoint_simulator_and_live_header() -> None:
         )
     assert google_api_resp.status_code == 200
     g_body = google_api_resp.json()
-    assert g_body["status"] == "RED"
+    assert g_body["status"] == "YELLOW"
     assert g_body["duration_sec"] == 68
     assert g_body["static_duration_sec"] == 40
     assert mock_post.call_args.kwargs["headers"]["X-Goog-Api-Key"] == "header-google-key"

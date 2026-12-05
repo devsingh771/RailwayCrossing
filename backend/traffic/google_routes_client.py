@@ -29,6 +29,7 @@ from backend.config import (
     GOOGLE_TRAFFIC_DEEP_RED_RATIO,
     GOOGLE_TRAFFIC_IDLE_TTL_SEC,
     GOOGLE_TRAFFIC_JAM_DEEP_RED_RATIO,
+    GOOGLE_TRAFFIC_JAM_RED_RATIO,
     GOOGLE_TRAFFIC_RED_RATIO,
     GOOGLE_TRAFFIC_SLOW_RATIO,
     TOMTOM_TRAFFIC_ZOOM,
@@ -59,8 +60,8 @@ _FIELD_MASK = (
 
 _GOOGLE_INTERVAL_LEVEL: dict[str, TrafficLevel] = {
     "NORMAL": TrafficLevel.GREEN,
-    "SLOW": TrafficLevel.YELLOW,
-    "TRAFFIC_JAM": TrafficLevel.RED,
+    "SLOW": TrafficLevel.GREEN,
+    "TRAFFIC_JAM": TrafficLevel.YELLOW,
 }
 
 _SEVERITY_ORDER: dict[TrafficLevel, int] = {
@@ -138,16 +139,18 @@ def classify_google_route_traffic(
             has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_DEEP_RED_RATIO
         ):
             return TrafficLevel.DEEP_RED, delay_ratio, rel_speed
-        if has_jam or delay_ratio >= GOOGLE_TRAFFIC_RED_RATIO:
+        if delay_ratio >= GOOGLE_TRAFFIC_RED_RATIO or (
+            has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_RED_RATIO
+        ):
             return TrafficLevel.RED, delay_ratio, rel_speed
-        if has_slow or delay_ratio >= GOOGLE_TRAFFIC_SLOW_RATIO:
+        if has_jam or delay_ratio >= GOOGLE_TRAFFIC_SLOW_RATIO:
             return TrafficLevel.YELLOW, delay_ratio, rel_speed
         return TrafficLevel.GREEN, delay_ratio, rel_speed
 
     if has_jam:
-        return TrafficLevel.RED, None, 0.35
+        return TrafficLevel.YELLOW, None, 0.55
     if has_slow:
-        return TrafficLevel.YELLOW, None, 0.60
+        return TrafficLevel.GREEN, None, 0.80
     if intervals:
         return TrafficLevel.GREEN, None, 0.90
     return TrafficLevel.UNKNOWN, None, None
@@ -411,7 +414,9 @@ class GoogleRoutesTrafficProvider:
                 sub_pts = coords[start_idx : end_idx + 1]
                 speed_tag = str(iv.get("speed", "NORMAL")).upper()
                 seg_level = _GOOGLE_INTERVAL_LEVEL.get(speed_tag, dir_level)
-                if single_interval or (dir_level == TrafficLevel.DEEP_RED and speed_tag == "TRAFFIC_JAM"):
+                if single_interval or (
+                    dir_level in (TrafficLevel.RED, TrafficLevel.DEEP_RED) and speed_tag == "TRAFFIC_JAM"
+                ):
                     if _SEVERITY_ORDER[dir_level] > _SEVERITY_ORDER[seg_level]:
                         seg_level = dir_level
                 seg_rel = (
