@@ -635,9 +635,10 @@ def test_cancelled_and_not_running_trains_removed_from_breakdown() -> None:
         )
 
 
-def test_startup_scan_cooldown_and_rate_limit_backoff() -> None:
-    # 1. Successful startup_scan cools down duplicate scans within 120s
-    p1 = LiveApiTelemetryProvider(api_key="test-key")
+def test_startup_scan_cooldown_and_rate_limit_backoff(tmp_path) -> None:
+    # 1. Successful startup_scan persists cooldown across restarts (18 min default)
+    cache_file = tmp_path / "startup_cooldown.json"
+    p1 = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
     now = datetime(2026, 12, 4, 12, 45, tzinfo=IST)
     calls1: list[str] = []
 
@@ -649,9 +650,23 @@ def test_startup_scan_cooldown_and_rate_limit_backoff() -> None:
         p1.get_corridor_trains(now=now, startup_scan=True)
         count_first = len(calls1)
         assert count_first >= 1
-        # Simulate new tab / F5 reload 15s later -> startup_scan cooldown prevents re-burst
-        p1.get_corridor_trains(now=datetime(2026, 12, 4, 12, 45, 15, tzinfo=IST), startup_scan=True)
+
+        # Simulate Chrome reload / reopen 2 min later (fresh provider instance loading disk cache)
+        # -> persisted 18m cooldown blocks another -2h startup scan!
+        p1_reopened = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
+        assert p1_reopened._last_startup_scan_at == now
+        p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 12, 47, tzinfo=IST), startup_scan=True)
         assert len(calls1) == count_first
+
+        # Normal T-11m final check (14304) and Refresh Now still work during the 18m startup cooldown,
+        # while _last_startup_scan_at stays at 12:45 (startup_scan remains blocked)
+        p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 12, 55, tzinfo=IST), startup_scan=True)
+        assert p1_reopened._last_startup_scan_at == now
+        assert len(calls1) == count_first + 1
+        assert calls1[-1].endswith("/14304")
+
+        p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 12, 55, 10, tzinfo=IST), force_refresh=True)
+        assert len(calls1) == count_first + 2
 
     # 2. HTTP 429 triggers error cooldown so failed trains are not immediately retried
     p2 = LiveApiTelemetryProvider(api_key="test-key")
@@ -1089,3 +1104,60 @@ def test_irctc_upstream_freshness_metadata_extracted_persisted_and_formatted(tmp
     assert "API updated 6m ago (02:18 IST)" in banner_txt
     assert "NTES updated 15m ago (02:10 IST)" in banner_txt
     assert "departed from Barara" in banner_txt
+
+
+def test_upstash_redis_persists_trackers_and_cooldown_across_disk_wipe(tmp_path) -> None:
+    """When local disk cache is wiped (Streamlit Cloud sleep/restart), Upstash Redis REST
+    restores _trackers and last_startup_scan_at so reopening makes 0 redundant -2h calls."""
+    remote_kv: dict[str, str] = {}
+
+    def _upstash_get(url: str, headers=None, timeout=4.0):
+        assert headers == {"Authorization": "Bearer up-tok"}
+        key = url.rsplit("/get/", 1)[-1]
+        return _mock_response({"result": remote_kv.get(key)})
+
+    def _upstash_post(url: str, headers=None, json=None, timeout=4.0):
+        assert headers == {"Authorization": "Bearer up-tok"}
+        assert json[0] == "SET"
+        remote_kv[json[1]] = json[2]
+        return _mock_response({"result": "OK"})
+
+    now = datetime(2026, 12, 4, 12, 45, tzinfo=IST)
+    disk_file_1 = tmp_path / "disk1.json"
+    disk_file_2 = tmp_path / "disk2_wiped.json"  # brand-new empty path simulating container wipe
+
+    with (
+        patch("backend.upstash_store.requests.get", side_effect=_upstash_get),
+        patch("backend.upstash_store.requests.post", side_effect=_upstash_post),
+    ):
+        p1 = LiveApiTelemetryProvider(
+            api_key="test-key",
+            persist_path=disk_file_1,
+            upstash_url="https://demo.upstash.io",
+            upstash_token="up-tok",
+            upstash_key="tracker_test",
+        )
+        irctc_calls: list[str] = []
+
+        def _irctc_effect(url: str, **kwargs):
+            irctc_calls.append(url)
+            return _mock_response({"success": True, "data": {"delay": {"currentDelayMin": 0}}})
+
+        with patch("backend.telemetry.live_api.requests.get", side_effect=_irctc_effect):
+            p1.get_corridor_trains(now=now, startup_scan=True)
+            assert len(irctc_calls) >= 1
+            assert "tracker_test" in remote_kv
+
+        # Simulate Streamlit Cloud sleep/reboot: local disk wiped (disk_file_2 does not exist)
+        p2 = LiveApiTelemetryProvider(
+            api_key="test-key",
+            persist_path=disk_file_2,
+            upstash_url="https://demo.upstash.io",
+            upstash_token="up-tok",
+            upstash_key="tracker_test",
+        )
+        assert p2._last_startup_scan_at == now
+        before = len(irctc_calls)
+        with patch("backend.telemetry.live_api.requests.get", side_effect=_irctc_effect):
+            p2.get_corridor_trains(now=datetime(2026, 12, 4, 12, 47, tzinfo=IST), startup_scan=True)
+        assert len(irctc_calls) == before

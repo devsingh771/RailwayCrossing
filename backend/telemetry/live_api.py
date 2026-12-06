@@ -7,6 +7,7 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -32,8 +33,13 @@ from backend.config import (
     LIVE_SOUTH_HALT_LEAD_MIN,
     LIVE_STABILITY_DIFF_MIN,
     LIVE_STARTUP_LOOKBACK_MIN,
+    LIVE_STARTUP_SCAN_COOLDOWN_SEC,
     NONSTOP_GZB_TO_FATAK_MIN_BY_CATEGORY,
     NONSTOP_MTC_TO_FATAK_MIN_BY_CATEGORY,
+    TRACKER_CACHE_PATH,
+    UPSTASH_REDIS_REST_TOKEN,
+    UPSTASH_REDIS_REST_URL,
+    UPSTASH_TRACKER_KEY,
 )
 from backend.data_loader import get_primary_crossing
 from backend.engine.eta import compute_closure_window
@@ -42,13 +48,15 @@ from backend.engine.state_machine import evaluate_crossing_state
 from backend.models import CrossingState, Direction, TrainRun
 from backend.telemetry.base import TelemetryProvider
 from backend.telemetry.simulator import build_corridor_runs
+from backend.upstash_store import UpstashJsonStore
 
 MIN_RECHECK_COOLDOWN_SEC = 180
 LATE_FAR_RECHECK_COOLDOWN_SEC = 300
 PRE_CLOSURE_CHECK_MIN = 18
 COLD_START_GRACE_MIN = 60
 ERROR_RETRY_COOLDOWN_SEC = 120
-STARTUP_SCAN_COOLDOWN_SEC = 120
+STARTUP_SCAN_COOLDOWN_SEC = LIVE_STARTUP_SCAN_COOLDOWN_SEC
+REMOTE_SYNC_INTERVAL_SEC = 60
 
 _HR_MIN_RE = re.compile(
     r"(\d+)\s*(?:hours|hour|hrs|hr|h)\s*(?:(\d+)\s*(?:minutes|minute|mins|min|m)?)?",
@@ -619,6 +627,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         stability_diff_min: int = LIVE_STABILITY_DIFF_MIN,
         max_checks_per_train: int = LIVE_MAX_CHECKS_PER_TRAIN,
         startup_lookback_min: int = LIVE_STARTUP_LOOKBACK_MIN,
+        startup_scan_cooldown_sec: int = STARTUP_SCAN_COOLDOWN_SEC,
         api_delay_lag_min: int = LIVE_API_DELAY_LAG_MIN,
         nonstop_api_delay_lag_min: int = LIVE_NONSTOP_API_DELAY_LAG_MIN,
         mud_to_fatak_min: int = LIVE_MUD_TO_FATAK_MIN,
@@ -627,6 +636,9 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         nonstop_muz_to_fatak_min: int = LIVE_NONSTOP_MUZ_TO_FATAK_MIN,
         timeout_sec: int = 12,
         persist_path: Path | None = None,
+        upstash_url: str | None = None,
+        upstash_token: str | None = None,
+        upstash_key: str | None = None,
     ) -> None:
         self.default_api_key = (IRCTC_API_KEY if api_key is None else api_key).strip()
         self.base_url = (base_url or IRCTC_API_BASE_URL).rstrip("/")
@@ -637,6 +649,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.stability_diff_min = stability_diff_min
         self.max_checks_per_train = max_checks_per_train
         self.startup_lookback_min = startup_lookback_min
+        self.startup_scan_cooldown_sec = max(0, int(startup_scan_cooldown_sec))
         self.api_delay_lag_min = max(0, int(api_delay_lag_min))
         self.nonstop_api_delay_lag_min = max(0, int(nonstop_api_delay_lag_min))
         self.mud_to_fatak_min = max(1, int(mud_to_fatak_min))
@@ -646,6 +659,20 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.timeout_sec = timeout_sec
         self.persist_path = persist_path
         self._persist_mtime: float = 0.0
+        use_env_upstash = persist_path is not None and persist_path == TRACKER_CACHE_PATH
+        resolved_upstash_url = upstash_url if upstash_url is not None else (
+            UPSTASH_REDIS_REST_URL if use_env_upstash else ""
+        )
+        resolved_upstash_token = upstash_token if upstash_token is not None else (
+            UPSTASH_REDIS_REST_TOKEN if use_env_upstash else ""
+        )
+        resolved_upstash_key = upstash_key if upstash_key is not None else UPSTASH_TRACKER_KEY
+        self._remote_store = UpstashJsonStore(
+            rest_url=resolved_upstash_url,
+            rest_token=resolved_upstash_token,
+            key=resolved_upstash_key,
+        )
+        self._last_remote_sync_epoch: float = 0.0
         self._lock = threading.RLock()
         self._trackers: dict[tuple[str, str], _TrainTrackerState] = {}
         self._last_startup_scan_at: datetime | None = None
@@ -653,38 +680,71 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.last_error: str | None = None
         self._load_persisted_trackers()
 
-    def _load_persisted_trackers(self) -> None:
+    def _apply_persisted_payload(self, raw: object) -> bool:
+        if not isinstance(raw, dict) or raw.get("_schema") != 3:
+            return False
+        loaded: dict[tuple[str, str], _TrainTrackerState] = {}
+        trackers_dict = raw.get("trackers") or {}
+        for key_str, state_dict in trackers_dict.items():
+            key_hash, run_id = key_str.split("|", 1)
+            loaded[(key_hash, run_id)] = _TrainTrackerState.from_dict(state_dict)
+        self._trackers = loaded
+        last_scan_raw = raw.get("last_startup_scan_at")
+        self._last_startup_scan_at = (
+            datetime.fromisoformat(last_scan_raw) if last_scan_raw else None
+        )
+        return True
+
+    def _write_local_cache(self, payload: dict) -> None:
+        if not self.persist_path:
+            return
+        tmp_path = self.persist_path.with_suffix(".tmp")
+        try:
+            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, self.persist_path)
+            self._persist_mtime = self.persist_path.stat().st_mtime
+        except Exception:
+            pass
+
+    def _load_persisted_trackers(self, fetch_remote: bool = True) -> None:
+        if fetch_remote and self._remote_store.enabled:
+            self._last_remote_sync_epoch = time.time()
+            remote_raw = self._remote_store.get_json()
+            if remote_raw is not None and self._apply_persisted_payload(remote_raw):
+                self._write_local_cache(remote_raw)
+                return
+
         if not self.persist_path or not self.persist_path.is_file():
             return
         try:
             mtime = self.persist_path.stat().st_mtime
             raw = json.loads(self.persist_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("_schema") != 3:
+            if not self._apply_persisted_payload(raw):
                 self._trackers = {}
-                self._persist_mtime = mtime
-                return
-            loaded: dict[tuple[str, str], _TrainTrackerState] = {}
-            trackers_dict = raw.get("trackers") or {}
-            for key_str, state_dict in trackers_dict.items():
-                key_hash, run_id = key_str.split("|", 1)
-                loaded[(key_hash, run_id)] = _TrainTrackerState.from_dict(state_dict)
-            self._trackers = loaded
             self._persist_mtime = mtime
         except Exception:
             self._trackers = {}
 
     def _sync_persisted_if_newer(self) -> None:
+        if self._remote_store.enabled and (time.time() - self._last_remote_sync_epoch) >= REMOTE_SYNC_INTERVAL_SEC:
+            self._last_remote_sync_epoch = time.time()
+            remote_raw = self._remote_store.get_json()
+            if remote_raw is not None and self._apply_persisted_payload(remote_raw):
+                self._write_local_cache(remote_raw)
+                return
+
         if not self.persist_path or not self.persist_path.is_file():
             return
         try:
             mtime = self.persist_path.stat().st_mtime
             if mtime > self._persist_mtime:
-                self._load_persisted_trackers()
+                self._load_persisted_trackers(fetch_remote=False)
         except Exception:
             pass
 
     def _save_persisted_trackers(self, now: datetime) -> None:
-        if not self.persist_path:
+        if not self.persist_path and not self._remote_store.enabled:
             return
         cutoff = now - timedelta(days=2)
         serializable = {
@@ -692,17 +752,19 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             for (kh, rid), st in self._trackers.items()
             if st.latest_eta >= cutoff
         }
-        tmp_path = self.persist_path.with_suffix(".tmp")
-        try:
-            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path.write_text(
-                json.dumps({"_schema": 3, "trackers": serializable}),
-                encoding="utf-8",
-            )
-            os.replace(tmp_path, self.persist_path)
-            self._persist_mtime = self.persist_path.stat().st_mtime
-        except Exception:
-            pass
+        payload = {
+            "_schema": 3,
+            "last_startup_scan_at": (
+                self._last_startup_scan_at.isoformat()
+                if self._last_startup_scan_at
+                else None
+            ),
+            "trackers": serializable,
+        }
+        self._write_local_cache(payload)
+        if self._remote_store.enabled:
+            self._remote_store.set_json(payload, ex_sec=172800)
+            self._last_remote_sync_epoch = time.time()
 
     def _lead_minutes(self, run: TrainRun) -> int:
         if not run.halts_at_mdnr:
@@ -1081,7 +1143,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             if (
                 effective_startup_scan
                 and self._last_startup_scan_at is not None
-                and 0 <= (now - self._last_startup_scan_at).total_seconds() < STARTUP_SCAN_COOLDOWN_SEC
+                and 0 <= (now - self._last_startup_scan_at).total_seconds() < self.startup_scan_cooldown_sec
             ):
                 effective_startup_scan = False
 
@@ -1130,12 +1192,14 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 elif res == "no_live_data":
                     no_data_trains.append(run.train_no)
 
-            if attempted > 0:
-                self._save_persisted_trackers(now)
-
             api_reachable = succeeded > 0 or len(no_data_trains) > 0
+            startup_updated = False
             if effective_startup_scan and (attempted == 0 or api_reachable):
                 self._last_startup_scan_at = now
+                startup_updated = True
+
+            if attempted > 0 or startup_updated:
+                self._save_persisted_trackers(now)
 
             known_delays: dict[str, int] = {}
             live_scoped_ids: set[str] = set()

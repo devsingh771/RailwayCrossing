@@ -103,6 +103,7 @@ LIVE_FINAL_CHECK_MIN = int(os.getenv("LIVE_FINAL_CHECK_MIN", "11"))
 LIVE_STABILITY_DIFF_MIN = int(os.getenv("LIVE_STABILITY_DIFF_MIN", "3"))
 LIVE_MAX_CHECKS_PER_TRAIN = int(os.getenv("LIVE_MAX_CHECKS_PER_TRAIN", "5"))
 LIVE_STARTUP_LOOKBACK_MIN = int(os.getenv("LIVE_STARTUP_LOOKBACK_MIN", "120"))
+LIVE_STARTUP_SCAN_COOLDOWN_SEC = int(os.getenv("LIVE_STARTUP_SCAN_COOLDOWN_SEC", "1080"))  # 18 min global startup-scan cooldown
 LIVE_API_DELAY_LAG_MIN = int(os.getenv("LIVE_API_DELAY_LAG_MIN", "0"))  # Replaced +6m blind lag with flanking MUD/MUZ departure anchor
 LIVE_NONSTOP_API_DELAY_LAG_MIN = int(os.getenv("LIVE_NONSTOP_API_DELAY_LAG_MIN", "0"))
 LIVE_MUD_TO_FATAK_MIN = int(os.getenv("LIVE_MUD_TO_FATAK_MIN", "10"))  # Halting Northbound: MUD (17.0 km) -> Fatak (27.34 km)
@@ -112,6 +113,11 @@ LIVE_NONSTOP_MUZ_TO_FATAK_MIN = int(os.getenv("LIVE_NONSTOP_MUZ_TO_FATAK_MIN", "
 TRACKER_CACHE_PATH = BASE_DIR / ".tracker_cache.json"
 TRAFFIC_CACHE_PATH = BASE_DIR / ".traffic_cache.json"
 TOMTOM_CACHE_PATH = BASE_DIR / ".tomtom_cache.json"
+
+# Optional external persistent store (Upstash Redis REST API) for Streamlit Cloud restarts/sleep
+UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+UPSTASH_TRACKER_KEY = os.getenv("UPSTASH_TRACKER_KEY", "modinagar_fatak:tracker_cache_v3").strip()
 
 # TomTom Orbis Traffic Flow Vector Tile API v2 settings
 TOMTOM_API_KEY = os.getenv("TOMTOM_API_KEY", "")

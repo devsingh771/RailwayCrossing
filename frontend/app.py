@@ -631,6 +631,16 @@ def main() -> None:
         page_icon="🚆",
         layout="wide",
     )
+    st.markdown(
+        """
+        <style>
+        html, body, .stApp, [data-testid="stAppViewContainer"] {
+            overscroll-behavior-y: contain !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.title("Modinagar Railway Crossing Status & Prediction")
     st.caption("Target Fatak: `28.830938, 77.574246` · Corridor: `GZB ↔ MUD ↔ MDNR ↔ MUZ ↔ MTC` (Method 1 Engine)")
