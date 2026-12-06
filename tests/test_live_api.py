@@ -1127,8 +1127,8 @@ def test_upstash_redis_persists_trackers_and_cooldown_across_disk_wipe(tmp_path)
     disk_file_2 = tmp_path / "disk2_wiped.json"  # brand-new empty path simulating container wipe
 
     with (
-        patch("backend.upstash_store.requests.get", side_effect=_upstash_get),
-        patch("backend.upstash_store.requests.post", side_effect=_upstash_post),
+        patch("backend.upstash_store.requests.Session.get", side_effect=_upstash_get),
+        patch("backend.upstash_store.requests.Session.post", side_effect=_upstash_post),
     ):
         p1 = LiveApiTelemetryProvider(
             api_key="test-key",

@@ -138,6 +138,7 @@ def test_traffic_endpoint_never_calls_irctc_and_dashboard_force_refresh_respects
 ) -> None:
     from unittest.mock import MagicMock, patch
     from tests.test_traffic import _encode_polyline
+    from backend.upstash_store import UpstashJsonStore
     import backend.main as main_mod
     import frontend.app as app_mod
 
@@ -167,9 +168,17 @@ def test_traffic_endpoint_never_calls_irctc_and_dashboard_force_refresh_respects
 
     orig_persist = main_mod._google_traffic_provider.persist_path
     orig_cached = main_mod._google_traffic_provider._cached
+    orig_live_persist = main_mod._live_provider.persist_path
+    orig_live_remote = main_mod._live_provider._remote_store
+    orig_live_trackers = dict(main_mod._live_provider._trackers)
+    orig_live_scan_at = main_mod._live_provider._last_startup_scan_at
     main_mod._google_traffic_provider.persist_path = tmp_path / "traffic_cache.json"
     main_mod._google_traffic_provider._cached = None
     main_mod._google_traffic_provider._persist_mtime = 0.0
+    main_mod._live_provider.persist_path = tmp_path / "tracker_cache.json"
+    main_mod._live_provider._remote_store = UpstashJsonStore("", "", "")
+    main_mod._live_provider._trackers = {}
+    main_mod._live_provider._last_startup_scan_at = None
     try:
         # 2. /traffic in live_api mode must NEVER trigger irctc.dev requests
         with (
@@ -238,6 +247,10 @@ def test_traffic_endpoint_never_calls_irctc_and_dashboard_force_refresh_respects
     finally:
         main_mod._google_traffic_provider.persist_path = orig_persist
         main_mod._google_traffic_provider._cached = orig_cached
+        main_mod._live_provider.persist_path = orig_live_persist
+        main_mod._live_provider._remote_store = orig_live_remote
+        main_mod._live_provider._trackers = orig_live_trackers
+        main_mod._live_provider._last_startup_scan_at = orig_live_scan_at
 
 
 def test_next_state_transition_dt_covers_all_states() -> None:

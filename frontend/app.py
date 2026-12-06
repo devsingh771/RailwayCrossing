@@ -318,7 +318,7 @@ def _render_live_timer_header(
     status: CrossingStatusResponse,
     clock_mode: str,
 ) -> None:
-    """Render status banner and a client-side 1s JS countdown timer without reloading the page."""
+    """Render status banner and a client-side 1s JS countdown timer without clipping on narrow screens."""
     style = _get_state_style(status.state)
     initial_countdown = (
         f"{status.countdown_sec // 60}m {status.countdown_sec % 60:02d}s"
@@ -330,32 +330,40 @@ def _render_live_timer_header(
     summary_html = _format_summary_html(status.summary)
     eval_str = status.evaluated_at.strftime("%a %d %b %Y, %H:%M:%S IST")
 
+    # Render main status banner via st.markdown so long summaries / mobile wrapping auto-expand cleanly.
+    st.markdown(
+        f"""
+        <div style="background:{style['bg']}; border-left:8px solid {style['border']};
+                    padding:16px 20px; border-radius:10px; margin-bottom:10px; color:#fafafa;">
+          <div style="font-size:13px; opacity:0.88; letter-spacing:0.4px;">
+            MODINAGAR FATAK (28.830938, 77.574246)
+          </div>
+          <div style="font-size:28px; font-weight:700; margin:4px 0;">
+            {style['badge']}
+          </div>
+          <div style="font-size:15px; line-height:1.45; word-break:break-word;">{summary_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     components.html(
         f"""
         <style>
           html, body {{ margin: 0; padding: 0; overflow: hidden; background: transparent; }}
         </style>
         <div id="header-root" style="font-family: system-ui, -apple-system, sans-serif; color: #fafafa;">
-          <div style="background:{style['bg']}; border-left:8px solid {style['border']};
-                      padding:16px 20px; border-radius:10px; margin-bottom:12px;">
-            <div style="font-size:13px; opacity:0.88; letter-spacing:0.4px;">
-              MODINAGAR FATAK (28.830938, 77.574246) ·
-              <span id="live-ist-clock">{eval_str}</span>
-            </div>
-            <div style="font-size:28px; font-weight:700; margin:4px 0;">
-              {style['badge']}
-            </div>
-            <div style="font-size:15px; line-height:1.4;">{summary_html}</div>
+          <div style="font-size:12px; color:#9da7b3; margin-bottom:6px;">
+            Live Clock: <span id="live-ist-clock">{eval_str}</span>
           </div>
-
-          <div style="display:grid; grid-template-columns: repeat(2, 1fr); gap:12px;">
-            <div style="background:#1b1f24; padding:12px 14px; border-radius:8px; border:1px solid #2d333b;">
+          <div style="display:grid; grid-template-columns: repeat(2, 1fr); gap:10px;">
+            <div style="background:#1b1f24; padding:10px 12px; border-radius:8px; border:1px solid #2d333b;">
               <div style="font-size:12px; color:#9da7b3;">Next State Change</div>
-              <div id="countdown-val" style="font-size:24px; font-weight:700; margin-top:4px;">{initial_countdown}</div>
+              <div id="countdown-val" style="font-size:clamp(18px, 5vw, 24px); font-weight:700; margin-top:4px; line-height:1.2;">{initial_countdown}</div>
             </div>
-            <div style="background:#1b1f24; padding:12px 14px; border-radius:8px; border:1px solid #2d333b;">
+            <div style="background:#1b1f24; padding:10px 12px; border-radius:8px; border:1px solid #2d333b;">
               <div style="font-size:12px; color:#9da7b3;">Confidence</div>
-              <div style="font-size:24px; font-weight:700; margin-top:4px;">{status.confidence.value}</div>
+              <div style="font-size:clamp(18px, 5vw, 24px); font-weight:700; margin-top:4px; line-height:1.2;">{status.confidence.value}</div>
             </div>
           </div>
         </div>
@@ -365,7 +373,7 @@ def _render_live_timer_header(
           const root = document.getElementById("header-root");
           function syncHeight() {{
             if (!root) return;
-            const h = Math.ceil(root.getBoundingClientRect().height) + 4;
+            const h = Math.ceil(root.getBoundingClientRect().height) + 6;
             if (window.frameElement) {{
               window.frameElement.style.height = h + "px";
             }}
@@ -416,7 +424,7 @@ def _render_live_timer_header(
         }})();
         </script>
         """,
-        height=270,
+        height=145,
     )
 
 

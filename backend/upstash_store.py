@@ -23,6 +23,7 @@ class UpstashJsonStore:
         self.rest_token = rest_token.strip()
         self.key = key.strip()
         self.timeout_sec = timeout_sec
+        self._session = requests.Session()
 
     @property
     def enabled(self) -> bool:
@@ -37,7 +38,7 @@ class UpstashJsonStore:
             return None
         try:
             url = f"{self.rest_url}/get/{quote(self.key, safe='')}"
-            resp = requests.get(url, headers=self._headers(), timeout=self.timeout_sec)
+            resp = self._session.get(url, headers=self._headers(), timeout=self.timeout_sec)
             if resp.status_code != 200:
                 return None
             body = resp.json()
@@ -55,7 +56,7 @@ class UpstashJsonStore:
             return False
         try:
             cmd = ["SET", self.key, json.dumps(payload), "EX", int(ex_sec)]
-            resp = requests.post(
+            resp = self._session.post(
                 self.rest_url,
                 headers=self._headers(),
                 json=cmd,
