@@ -313,7 +313,7 @@ def test_google_polyline_decoder_and_classification() -> None:
     assert abs(decoded[1][0] - 28.83094) < 1e-5
     assert abs(decoded[1][1] - 77.57425) < 1e-5
 
-    # Green: NORMAL or mild SLOW market-road baseline (< 1.50x)
+    # Green: NORMAL, mild SLOW, or small absolute delay (< 45s extra) even with TRAFFIC_JAM
     lvl_g, ratio_g, rel_g = classify_google_route_traffic(
         [{"speed": "NORMAL"}], duration_sec=44, static_duration_sec=40
     )
@@ -322,25 +322,30 @@ def test_google_polyline_decoder_and_classification() -> None:
     assert rel_g == round(40 / 44, 3)
 
     lvl_slow_market, _, _ = classify_google_route_traffic(
-        [{"speed": "SLOW"}], duration_sec=50, static_duration_sec=40
+        [{"speed": "SLOW"}], duration_sec=160, static_duration_sec=100
     )
     assert lvl_slow_market == TrafficLevel.GREEN
 
-    # Yellow: Google Red (TRAFFIC_JAM with moderate ratio < 1.80x)
+    lvl_short_hiccup, _, _ = classify_google_route_traffic(
+        [{"speed": "TRAFFIC_JAM"}], duration_sec=75, static_duration_sec=40
+    )
+    assert lvl_short_hiccup == TrafficLevel.GREEN  # +35s extra < 45s min threshold
+
+    # Yellow: Google Red / moderate market slowdown (TRAFFIC_JAM + >= 1.85x & >= +45s, or >= 2.00x)
     lvl_y, _, _ = classify_google_route_traffic(
-        [{"speed": "TRAFFIC_JAM"}], duration_sec=64, static_duration_sec=40
+        [{"speed": "TRAFFIC_JAM"}], duration_sec=195, static_duration_sec=100
     )
     assert lvl_y == TrafficLevel.YELLOW
 
-    # Red: Google Deep Red band (TRAFFIC_JAM + 1.80x..2.49x, or ratio 2.20x..2.99x)
+    # Red: real fatak backup (TRAFFIC_JAM + >= 2.50x & >= +90s, or >= 3.00x)
     lvl_r, _, _ = classify_google_route_traffic(
-        [{"speed": "TRAFFIC_JAM"}], duration_sec=90, static_duration_sec=40
+        [{"speed": "TRAFFIC_JAM"}], duration_sec=265, static_duration_sec=100
     )
     assert lvl_r == TrafficLevel.RED
 
-    # Deep Red: severe standstill (TRAFFIC_JAM + ratio >= 2.50x or ratio >= 3.00x)
+    # Deep Red: severe standstill (TRAFFIC_JAM + >= 3.30x & >= +150s, or >= 4.00x)
     lvl_dr, _, _ = classify_google_route_traffic(
-        [{"speed": "TRAFFIC_JAM"}], duration_sec=104, static_duration_sec=40
+        [{"speed": "TRAFFIC_JAM"}], duration_sec=340, static_duration_sec=100
     )
     assert lvl_dr == TrafficLevel.DEEP_RED
 
@@ -352,8 +357,8 @@ def test_google_routes_provider_smart_polling_and_fallback() -> None:
     route_payload = {
         "routes": [
             {
-                "duration": "72s",
-                "staticDuration": "40s",
+                "duration": "260s",
+                "staticDuration": "100s",
                 "distanceMeters": 295,
                 "polyline": {"encodedPolyline": poly},
                 "travelAdvisory": {
@@ -393,10 +398,10 @@ def test_google_routes_provider_smart_polling_and_fallback() -> None:
     assert sent_body["routingPreference"] == "TRAFFIC_AWARE"
     assert sent_body["extraComputations"] == ["TRAFFIC_ON_POLYLINE"]
 
-    assert res1.status == TrafficLevel.RED  # Google Deep Red (TRAFFIC_JAM + 72/40 = 1.80x) -> Red on market road
-    assert res1.duration_sec == 72
-    assert res1.static_duration_sec == 40
-    assert res1.delay_ratio == 1.8
+    assert res1.status == TrafficLevel.RED  # TRAFFIC_JAM + 260/100 = 2.60x (+160s extra) -> Red
+    assert res1.duration_sec == 260
+    assert res1.static_duration_sec == 100
+    assert res1.delay_ratio == 2.6
     assert res1.segment_count == 4  # 2 intervals x 2 directions
     assert "Cached" in res2.source
     assert "Live" in res3.source
@@ -498,11 +503,11 @@ def test_google_bidirectional_picks_worst_and_detour_triggers_deep_red() -> None
                 }]
             }
         else:
-            # E->W jammed
+            # E->W moderately busy
             resp.json.return_value = {
                 "routes": [{
-                    "duration": "66s",
-                    "staticDuration": "40s",
+                    "duration": "200s",
+                    "staticDuration": "100s",
                     "distanceMeters": 292,
                     "polyline": {"encodedPolyline": poly_direct},
                     "travelAdvisory": {"speedReadingIntervals": [{"speed": "TRAFFIC_JAM"}]},
@@ -513,7 +518,7 @@ def test_google_bidirectional_picks_worst_and_detour_triggers_deep_red() -> None
     gp = GoogleRoutesTrafficProvider(api_key="gmaps-key", bidirectional=True)
     with patch("backend.traffic.google_routes_client.requests.post", side_effect=_bidir_side_effect):
         res_bi = gp.get_fatak_traffic(crossing=crossing, now=now)
-    assert res_bi.status == TrafficLevel.YELLOW  # Google Red (66/40=1.65x + TRAFFIC_JAM) -> Yellow on market road
+    assert res_bi.status == TrafficLevel.YELLOW  # 200/100=2.00x (+100s) + TRAFFIC_JAM -> Yellow on market road
     assert "W→E" in res_bi.summary and "E→W" in res_bi.summary
 
     # 2) Detour guard: Google detours > 550m around blocked fatak -> DEEP_RED + road_closure=True

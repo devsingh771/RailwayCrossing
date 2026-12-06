@@ -30,6 +30,10 @@ from backend.config import (
     GOOGLE_TRAFFIC_IDLE_TTL_SEC,
     GOOGLE_TRAFFIC_JAM_DEEP_RED_RATIO,
     GOOGLE_TRAFFIC_JAM_RED_RATIO,
+    GOOGLE_TRAFFIC_JAM_YELLOW_RATIO,
+    GOOGLE_TRAFFIC_MIN_DEEP_RED_EXTRA_SEC,
+    GOOGLE_TRAFFIC_MIN_RED_EXTRA_SEC,
+    GOOGLE_TRAFFIC_MIN_YELLOW_EXTRA_SEC,
     GOOGLE_TRAFFIC_RED_RATIO,
     GOOGLE_TRAFFIC_SLOW_RATIO,
     TOMTOM_TRAFFIC_ZOOM,
@@ -135,15 +139,21 @@ def classify_google_route_traffic(
     has_slow = "SLOW" in speeds
 
     if delay_ratio is not None:
-        if delay_ratio >= GOOGLE_TRAFFIC_DEEP_RED_RATIO or (
-            has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_DEEP_RED_RATIO
+        extra_sec = max(0, (duration_sec or 0) - (static_duration_sec or 0))
+        if extra_sec >= GOOGLE_TRAFFIC_MIN_DEEP_RED_EXTRA_SEC and (
+            delay_ratio >= GOOGLE_TRAFFIC_DEEP_RED_RATIO
+            or (has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_DEEP_RED_RATIO)
         ):
             return TrafficLevel.DEEP_RED, delay_ratio, rel_speed
-        if delay_ratio >= GOOGLE_TRAFFIC_RED_RATIO or (
-            has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_RED_RATIO
+        if extra_sec >= GOOGLE_TRAFFIC_MIN_RED_EXTRA_SEC and (
+            delay_ratio >= GOOGLE_TRAFFIC_RED_RATIO
+            or (has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_RED_RATIO)
         ):
             return TrafficLevel.RED, delay_ratio, rel_speed
-        if has_jam or delay_ratio >= GOOGLE_TRAFFIC_SLOW_RATIO:
+        if extra_sec >= GOOGLE_TRAFFIC_MIN_YELLOW_EXTRA_SEC and (
+            delay_ratio >= GOOGLE_TRAFFIC_SLOW_RATIO
+            or (has_jam and delay_ratio >= GOOGLE_TRAFFIC_JAM_YELLOW_RATIO)
+        ):
             return TrafficLevel.YELLOW, delay_ratio, rel_speed
         return TrafficLevel.GREEN, delay_ratio, rel_speed
 
@@ -414,7 +424,9 @@ class GoogleRoutesTrafficProvider:
                 sub_pts = coords[start_idx : end_idx + 1]
                 speed_tag = str(iv.get("speed", "NORMAL")).upper()
                 seg_level = _GOOGLE_INTERVAL_LEVEL.get(speed_tag, dir_level)
-                if single_interval or (
+                if dir_level == TrafficLevel.GREEN:
+                    seg_level = TrafficLevel.GREEN
+                elif single_interval or (
                     dir_level in (TrafficLevel.RED, TrafficLevel.DEEP_RED) and speed_tag == "TRAFFIC_JAM"
                 ):
                     if _SEVERITY_ORDER[dir_level] > _SEVERITY_ORDER[seg_level]:

@@ -106,8 +106,8 @@ def test_traffic_endpoint_simulator_and_live_header() -> None:
     g_resp.json.return_value = {
         "routes": [
             {
-                "duration": "68s",
-                "staticDuration": "40s",
+                "duration": "200s",
+                "staticDuration": "100s",
                 "distanceMeters": 295,
                 "polyline": {"encodedPolyline": poly},
                 "travelAdvisory": {
@@ -128,8 +128,8 @@ def test_traffic_endpoint_simulator_and_live_header() -> None:
     assert google_api_resp.status_code == 200
     g_body = google_api_resp.json()
     assert g_body["status"] == "YELLOW"
-    assert g_body["duration_sec"] == 68
-    assert g_body["static_duration_sec"] == 40
+    assert g_body["duration_sec"] == 200
+    assert g_body["static_duration_sec"] == 100
     assert mock_post.call_args.kwargs["headers"]["X-Goog-Api-Key"] == "header-google-key"
 
 
