@@ -1,6 +1,6 @@
 """Tests for dynamic direction-aware irctc.dev /api/v1/live/{trainNo} rules."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
@@ -1161,3 +1161,144 @@ def test_upstash_redis_persists_trackers_and_cooldown_across_disk_wipe(tmp_path)
         with patch("backend.telemetry.live_api.requests.get", side_effect=_irctc_effect):
             p2.get_corridor_trains(now=datetime(2026, 12, 4, 12, 47, tzinfo=IST), startup_scan=True)
         assert len(irctc_calls) == before
+
+
+def test_stale_ntes_unlocks_and_retries_every_8m_up_to_cap() -> None:
+    """When ntes_last_updated is > 17m old and train has not passed MDNR/MUD/MUZ:
+    - Do not set locked_until_final=True before T - 11m
+    - Do not permanently set final_check_done=True at T - 11m
+    - Retry every 8m up to +4 extra checks, and extend post_eta_cutoff to 40m
+    - Fresh NTES (<= 17m) stops normally at T - 11m with 0 extra calls.
+    """
+    # 1. Stale NTES (>17m old): retries at 8m intervals past T - 11m and beyond +15m (up to +40m / +4 cap)
+    provider = LiveApiTelemetryProvider(api_key="test-key")
+    stale_time = datetime(2026, 12, 3, 12, 40, tzinfo=IST)  # >30m old during 13:12-14:05 window
+    calls_14332: list[datetime] = []
+    cur_now = datetime(2026, 12, 3, 13, 12, tzinfo=IST)
+
+    def _stale_effect(url: str, **kwargs):
+        if "/live/14332" in url:
+            calls_14332.append(cur_now)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": stale_time.strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 0},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_stale_effect):
+        # 13:12 (~19.5m before 13:31:30 ETA): initial check sees stale NTES -> must NOT lock early
+        cur_now = datetime(2026, 12, 3, 13, 12, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        tr = next(v for (k, v) in provider._trackers.items() if k[1].endswith(":14332"))
+        assert tr.locked_until_final is False
+        assert tr.final_check_done is False
+        assert len(calls_14332) == 1
+
+        # 13:17 (only 5m later < 8m cooldown) -> skipped
+        cur_now = datetime(2026, 12, 3, 13, 17, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 1
+
+        # 13:20:30 (T - 11m, >= 8m later) -> checked, still stale -> stays unlocked, final_check_done=False
+        cur_now = datetime(2026, 12, 3, 13, 20, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 2
+        assert tr.final_check_done is False
+        assert tr.locked_until_final is False
+
+        # +8m -> 13:28:30 (stale retry #1)
+        cur_now = datetime(2026, 12, 3, 13, 28, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 3 and tr.stale_extra_checks == 1 and tr.final_check_done is False
+
+        # +8m -> 13:36:30 (stale retry #2)
+        cur_now = datetime(2026, 12, 3, 13, 36, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 4 and tr.stale_extra_checks == 2 and tr.final_check_done is False
+
+        # +11m -> 13:47:30 (beyond normal +15m cutoff, within +40m extended cutoff! -> stale retry #3)
+        cur_now = datetime(2026, 12, 3, 13, 47, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 5 and tr.stale_extra_checks == 3 and tr.final_check_done is False
+
+        # +8m -> 13:55:30 (stale retry #4 -> hits +4 cap -> stops)
+        cur_now = datetime(2026, 12, 3, 13, 55, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 6 and tr.stale_extra_checks == 4 and tr.final_check_done is True
+
+        # +8m -> 14:03:30 (no further calls)
+        cur_now = datetime(2026, 12, 3, 14, 3, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 6
+
+    # 2. Fresh NTES (<=17m old): stops normally at T - 11m with 0 extra calls
+    fresh_provider = LiveApiTelemetryProvider(api_key="test-key")
+    fresh_calls: list[datetime] = []
+
+    def _fresh_effect(url: str, **kwargs):
+        if "/live/14332" in url:
+            fresh_calls.append(cur_now)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": (cur_now - timedelta(minutes=5)).strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 0},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_fresh_effect):
+        cur_now = datetime(2026, 12, 3, 13, 12, tzinfo=IST)
+        fresh_provider.get_corridor_trains(now=cur_now)
+        tr_fresh = next(v for (k, v) in fresh_provider._trackers.items() if k[1].endswith(":14332"))
+        assert tr_fresh.locked_until_final is True
+        assert len(fresh_calls) == 1
+
+        cur_now = datetime(2026, 12, 3, 13, 21, tzinfo=IST)  # T - 10.5m -> final check stops
+        fresh_provider.get_corridor_trains(now=cur_now)
+        assert len(fresh_calls) == 2
+        assert tr_fresh.final_check_done is True
+
+        cur_now = datetime(2026, 12, 3, 13, 29, tzinfo=IST)
+        fresh_provider.get_corridor_trains(now=cur_now)
+        assert len(fresh_calls) == 2
+
+
+def test_stale_ntes_stops_immediately_once_train_passes_flanking_mud_or_muz() -> None:
+    """Even if lastUpdated looks >17m old, once train passed MUD/MUZ/MDNR, stop retrying after T - 11m."""
+    provider = LiveApiTelemetryProvider(api_key="test-key")
+    stale_time = datetime(2026, 12, 3, 12, 40, tzinfo=IST)
+    calls: list[str] = []
+
+    def _passed_muz_effect(url: str, **kwargs):
+        if "/live/14332" in url:
+            calls.append(url)
+        # 14332 is Southbound; MUZ passed at 13:14 -> ETA fatak ~13:22 -> at 13:15 in final 11m window
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": stale_time.strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 0},
+                    "stations": [
+                        {"stationCode": "MUZ", "status": "passed", "actualDeparture": "13:14"},
+                        {"stationCode": "MDNR", "status": "upcoming"},
+                    ],
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_passed_muz_effect):
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 13, 15, tzinfo=IST))
+        tr = next(v for (k, v) in provider._trackers.items() if k[1].endswith(":14332"))
+        assert len(calls) == 1
+        assert tr.passed_anchor is True
+        assert tr.final_check_done is True
+
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 13, 24, tzinfo=IST))
+        assert len(calls) == 1

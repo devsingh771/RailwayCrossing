@@ -32,6 +32,10 @@ from backend.config import (
     LIVE_NORTH_HALT_LEAD_MIN,
     LIVE_SOUTH_HALT_LEAD_MIN,
     LIVE_STABILITY_DIFF_MIN,
+    LIVE_STALE_NTES_AGE_MIN,
+    LIVE_STALE_NTES_EXTRA_CHECKS,
+    LIVE_STALE_NTES_POST_ETA_MIN,
+    LIVE_STALE_NTES_RETRY_COOLDOWN_SEC,
     LIVE_STARTUP_LOOKBACK_MIN,
     LIVE_STARTUP_SCAN_COOLDOWN_SEC,
     NONSTOP_GZB_TO_FATAK_MIN_BY_CATEGORY,
@@ -547,9 +551,11 @@ class _TrainTrackerState:
     latest_eta: datetime
     latest_delay_min: int = 0
     checks_done: int = 0
+    stale_extra_checks: int = 0
     locked_until_final: bool = False
     final_check_done: bool = False
     pre_closure_check_done: bool = False
+    passed_anchor: bool = False
     excluded: bool = False
     no_live_data: bool = False
     last_checked_at: datetime | None = None
@@ -565,9 +571,11 @@ class _TrainTrackerState:
             "latest_eta": self.latest_eta.isoformat(),
             "latest_delay_min": self.latest_delay_min,
             "checks_done": self.checks_done,
+            "stale_extra_checks": self.stale_extra_checks,
             "locked_until_final": self.locked_until_final,
             "final_check_done": self.final_check_done,
             "pre_closure_check_done": self.pre_closure_check_done,
+            "passed_anchor": self.passed_anchor,
             "excluded": self.excluded,
             "no_live_data": self.no_live_data,
             "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
@@ -590,9 +598,11 @@ class _TrainTrackerState:
             latest_eta=datetime.fromisoformat(raw["latest_eta"]),
             latest_delay_min=int(raw.get("latest_delay_min", 0)),
             checks_done=int(raw.get("checks_done", 0)),
+            stale_extra_checks=int(raw.get("stale_extra_checks", 0)),
             locked_until_final=bool(raw.get("locked_until_final", False)),
             final_check_done=bool(raw.get("final_check_done", False)),
             pre_closure_check_done=bool(raw.get("pre_closure_check_done", False)),
+            passed_anchor=bool(raw.get("passed_anchor", False)),
             excluded=bool(raw.get("excluded", False)),
             no_live_data=bool(raw.get("no_live_data", False)),
             last_checked_at=datetime.fromisoformat(last_chk) if last_chk else None,
@@ -634,6 +644,10 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         muz_to_fatak_min: int = LIVE_MUZ_TO_FATAK_MIN,
         nonstop_mud_to_fatak_min: int = LIVE_NONSTOP_MUD_TO_FATAK_MIN,
         nonstop_muz_to_fatak_min: int = LIVE_NONSTOP_MUZ_TO_FATAK_MIN,
+        stale_ntes_age_min: int = LIVE_STALE_NTES_AGE_MIN,
+        stale_ntes_retry_cooldown_sec: int = LIVE_STALE_NTES_RETRY_COOLDOWN_SEC,
+        stale_ntes_extra_checks: int = LIVE_STALE_NTES_EXTRA_CHECKS,
+        stale_ntes_post_eta_min: int = LIVE_STALE_NTES_POST_ETA_MIN,
         timeout_sec: int = 12,
         persist_path: Path | None = None,
         upstash_url: str | None = None,
@@ -656,6 +670,10 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.muz_to_fatak_min = max(1, int(muz_to_fatak_min))
         self.nonstop_mud_to_fatak_min = max(1, int(nonstop_mud_to_fatak_min))
         self.nonstop_muz_to_fatak_min = max(1, int(nonstop_muz_to_fatak_min))
+        self.stale_ntes_age_min = max(1, int(stale_ntes_age_min))
+        self.stale_ntes_retry_cooldown_sec = max(60, int(stale_ntes_retry_cooldown_sec))
+        self.stale_ntes_extra_checks = max(0, int(stale_ntes_extra_checks))
+        self.stale_ntes_post_eta_min = max(15, int(stale_ntes_post_eta_min))
         self.timeout_sec = timeout_sec
         self.persist_path = persist_path
         self._persist_mtime: float = 0.0
@@ -785,6 +803,13 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 return True
         return False
 
+    def _is_stale_ntes(self, tracker: _TrainTrackerState, now: datetime) -> bool:
+        """Return True when NTES lastUpdated is older than threshold and train has not passed MDNR/MUD/MUZ."""
+        if tracker.passed_anchor or tracker.ntes_last_updated is None:
+            return False
+        ntes_age_min = (now - tracker.ntes_last_updated).total_seconds() / 60.0
+        return ntes_age_min > self.stale_ntes_age_min
+
     def _should_query_now(
         self,
         tracker: _TrainTrackerState,
@@ -797,7 +822,9 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         if self._in_error_cooldown(tracker, now):
             return False
 
-        post_eta_cutoff = tracker.latest_eta + timedelta(minutes=15)
+        stale_ntes = self._is_stale_ntes(tracker, now)
+        post_eta_min = self.stale_ntes_post_eta_min if stale_ntes else 15
+        post_eta_cutoff = tracker.latest_eta + timedelta(minutes=post_eta_min)
         if tracker.checks_done == 0:
             cold_cutoff = tracker.scheduled_eta + timedelta(minutes=COLD_START_GRACE_MIN)
             return tracker.scheduled_eta - timedelta(minutes=lead_min) <= now <= cold_cutoff
@@ -832,11 +859,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
 
         if tracker.last_checked_at is not None:
             elapsed = abs((now - tracker.last_checked_at).total_seconds())
-            cooldown_sec = (
-                LATE_FAR_RECHECK_COOLDOWN_SEC
-                if tracker.latest_delay_min > 3 and now < pre_closure_at
-                else MIN_RECHECK_COOLDOWN_SEC
-            )
+            if stale_ntes:
+                cooldown_sec = self.stale_ntes_retry_cooldown_sec
+            elif tracker.latest_delay_min > 3 and now < pre_closure_at:
+                cooldown_sec = LATE_FAR_RECHECK_COOLDOWN_SEC
+            else:
+                cooldown_sec = MIN_RECHECK_COOLDOWN_SEC
             if elapsed < cooldown_sec:
                 return False
 
@@ -1003,6 +1031,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 new_eta = max_eta
                 delay_min = max(0, int((new_eta - tracker.scheduled_eta).total_seconds() // 60))
 
+        prev_checked_at = tracker.last_checked_at
+        tracker.passed_anchor = passed_mdnr or reached_downstream or (flanking_dep_dt is not None)
         tracker.latest_delay_min = delay_min
         tracker.latest_eta = new_eta
         tracker.checks_done += 1
@@ -1010,13 +1040,41 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         tracker.pre_closure_check_done = now >= new_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
 
         diff_min = abs((new_eta - prev_eta).total_seconds()) / 60.0
-        # Evaluate T - final_check_min (11m) completion strictly against the UPDATED live ETA (or passed status)
-        if passed_mdnr or reached_downstream or now >= new_eta - timedelta(minutes=self.final_check_min):
+        stale_ntes = self._is_stale_ntes(tracker, now)
+        final_window_dt = new_eta - timedelta(minutes=self.final_check_min)
+        in_final_window = now >= final_window_dt
+
+        # Evaluate T - final_check_min (11m) completion strictly against UPDATED live ETA (or passed status).
+        # If NTES is stale (>17m) and train hasn't passed MDNR/MUD/MUZ, unlock & allow up to +4 retries every 8m.
+        if passed_mdnr or reached_downstream:
             tracker.locked_until_final = True
             tracker.final_check_done = True
+        elif in_final_window:
+            if not stale_ntes:
+                tracker.locked_until_final = True
+                tracker.final_check_done = True
+            else:
+                was_already_in_final = prev_checked_at is not None and prev_checked_at >= prev_eta - timedelta(
+                    minutes=self.final_check_min
+                )
+                if was_already_in_final:
+                    tracker.stale_extra_checks += 1
+                total_cap = self.max_checks_per_train + self.stale_ntes_extra_checks
+                if tracker.stale_extra_checks >= self.stale_ntes_extra_checks or tracker.checks_done >= total_cap:
+                    tracker.locked_until_final = True
+                    tracker.final_check_done = True
+                else:
+                    tracker.locked_until_final = False
+                    tracker.final_check_done = False
         elif yet_delay is not None:
             # Never lock a train that has not departed its origin yet; re-evaluate as delay grows
             tracker.locked_until_final = False
+        elif stale_ntes:
+            # Stale NTES (>17m) before T - 11m: never lock early on stale zero/low delay
+            tracker.locked_until_final = False
+            if tracker.checks_done >= self.max_checks_per_train + self.stale_ntes_extra_checks:
+                tracker.locked_until_final = True
+                tracker.final_check_done = True
         elif tracker.checks_done >= self.max_checks_per_train:
             tracker.locked_until_final = True
         elif delay_min > 3:

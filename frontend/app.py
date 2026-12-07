@@ -36,7 +36,13 @@ def _sync_streamlit_secrets_to_env() -> None:
 
 _sync_streamlit_secrets_to_env()
 
-from backend.config import CLOSING_SOON_WINDOW_SEC, IST, LOOKAHEAD_HOURS, MERGE_GAP_SEC
+from backend.config import (
+    CLOSING_SOON_WINDOW_SEC,
+    IST,
+    LOOKAHEAD_HOURS,
+    MERGE_GAP_SEC,
+    NTES_STALE_MEDIUM_AGE_MIN,
+)
 from backend.data_loader import get_primary_crossing, load_corridor, load_train_chart
 from backend.engine.eta import compute_closure_window
 from backend.engine.state_machine import evaluate_crossing_state
@@ -126,6 +132,16 @@ def _format_traffic_ui_summary(road_traffic: RoadTrafficStatus) -> str:
         r"^(?:Deep Red|Red|Yellow|Green)\s+Traffic\b",
         t_style["label"],
         road_traffic.summary,
+    )
+
+
+def _format_traffic_source_html(source: str) -> str:
+    """Escape traffic source and highlight the 'Updated ...' timestamp in yellow."""
+    escaped = html.escape(source)
+    return re.sub(
+        r"(Updated [^()]+(?:\([^)]*\))?)",
+        lambda m: _badge_span(m.group(1), "#ffc107", "#111111"),
+        escaped,
     )
 
 
@@ -342,12 +358,13 @@ def _badge_span(text: str, bg: str, fg: str = "#ffffff") -> str:
 
 
 def _format_summary_html(summary: str) -> str:
-    """Escape summary HTML and highlight key status phrases (green, yellow, red)."""
+    """Escape summary HTML and highlight key status phrases (green, yellow, red, amber warning)."""
     formatted = html.escape(summary)
     highlights = (
         (r"(Opened recently \(~\d+ min ago)", "#198754", "#ffffff"),
         (r"(Clear Open at \d{2}:\d{2})", "#ffc107", "#111111"),
-        (r"(Next closure at .*)$", "#dc3545", "#ffffff"),
+        (r"(Next closure at .*?)(?=\s*·\s*⚠️|$)", "#dc3545", "#ffffff"),
+        (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
     )
     for pattern, bg, fg in highlights:
         formatted = re.sub(pattern, lambda m, b=bg, f=fg: _badge_span(m.group(1), b, f), formatted)
@@ -535,7 +552,7 @@ def _render_fatak_traffic_card(road_traffic: RoadTrafficStatus | None) -> None:
         else f"Tile {road_traffic.tile_z}/{road_traffic.tile_x}/{road_traffic.tile_y}"
     )
     summary_escaped = html.escape(_format_traffic_ui_summary(road_traffic))
-    source_escaped = html.escape(road_traffic.source)
+    source_html = _format_traffic_source_html(road_traffic.source)
 
     st.markdown(
         f"""
@@ -543,8 +560,8 @@ def _render_fatak_traffic_card(road_traffic: RoadTrafficStatus | None) -> None:
                     padding:14px 18px; border-radius:10px; margin-bottom:14px; color:#fafafa;">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
             <div>
-              <div style="font-size:12px; opacity:0.85; letter-spacing:0.4px;">
-                LATIFPUR TIBRA ROAD (FATAK ROAD) TRAFFIC · {source_escaped} · {meta_txt}
+              <div style="font-size:12px; color:rgba(250,250,250,0.88); letter-spacing:0.4px;">
+                LATIFPUR TIBRA ROAD (FATAK ROAD) TRAFFIC · {source_html} · {meta_txt}
               </div>
               <div style="font-size:22px; font-weight:700; margin:3px 0;">
                 {t_style['badge']}
@@ -657,6 +674,28 @@ def _format_age_label(dt: datetime | None, ref_dt: datetime) -> str:
     return f"{ago} ({dt.strftime('%H:%M IST')})"
 
 
+def _stale_ntes_age_min(obj: object, ref_dt: datetime) -> int | None:
+    """Return whole minutes since NTES update if > NTES_STALE_MEDIUM_AGE_MIN (20m), else None."""
+    ntes_upd = getattr(obj, "ntes_last_updated", None)
+    if ntes_upd is None:
+        return None
+    age_sec = (ref_dt - ntes_upd).total_seconds()
+    if age_sec / 60.0 > NTES_STALE_MEDIUM_AGE_MIN:
+        return int(age_sec // 60)
+    return None
+
+
+def _format_ntes_updated_cell(obj: object, ref_dt: datetime) -> str:
+    """Format only NTES lastUpdated timestamp/age for breakdown & corridor tables."""
+    ntes_upd = getattr(obj, "ntes_last_updated", None)
+    if ntes_upd is None:
+        return "—"
+    label = _format_age_label(ntes_upd, ref_dt)
+    if _stale_ntes_age_min(obj, ref_dt) is not None:
+        return f"⚠️ {label} (stale)"
+    return label
+
+
 def _format_freshness_summary(obj: object, ref_dt: datetime) -> str:
     """Build concise freshness string from api_updated_at, ntes_last_updated, and last_checked_at."""
     parts: list[str] = []
@@ -666,7 +705,11 @@ def _format_freshness_summary(obj: object, ref_dt: datetime) -> str:
     if api_upd is not None:
         parts.append(f"API updated {_format_age_label(api_upd, ref_dt)}")
     if ntes_upd is not None:
-        parts.append(f"NTES updated {_format_age_label(ntes_upd, ref_dt)}")
+        stale_min = _stale_ntes_age_min(obj, ref_dt)
+        if stale_min is not None:
+            parts.append(f"⚠️ NTES updated {_format_age_label(ntes_upd, ref_dt)} (stale)")
+        else:
+            parts.append(f"NTES updated {_format_age_label(ntes_upd, ref_dt)}")
     if polled_at is not None:
         parts.append(f"Polled {_format_age_label(polled_at, ref_dt)}")
     return " · ".join(parts) if parts else "—"
@@ -853,12 +896,6 @@ def main() -> None:
     _render_live_timer_header(status, clock_mode)
     _render_fatak_traffic_card(road_traffic)
 
-    freshness_note = _pick_banner_freshness(status, runs) if mode == "live_api" else ""
-    if freshness_note:
-        st.info(f"Telemetry: {status.telemetry_source} | {freshness_note} — {status.disclaimer}")
-    else:
-        st.info(f"Telemetry: {status.telemetry_source} — {status.disclaimer}")
-
     tab1, tab2, tab3, tab4 = st.tabs(
         [
             "Per-Train Closure Breakdown",
@@ -873,20 +910,26 @@ def main() -> None:
         detail_rows = []
         for blk in all_blocks:
             for tr in blk.trains:
+                stale_min = _stale_ntes_age_min(tr, status.evaluated_at)
+                conf_label = (
+                    f"{tr.confidence.value} (⚠️ NTES {stale_min}m old)"
+                    if stale_min is not None
+                    else tr.confidence.value
+                )
                 detail_rows.append(
                     {
                         "Train No": tr.train_no,
                         "Name": tr.train_name,
-                        "Dir": tr.direction.value,
+                        "Live Location": getattr(tr, "current_location_label", None) or "—",
+                        "NTES Updated": _format_ntes_updated_cell(tr, status.evaluated_at),
+                        "Confidence": conf_label,
                         "Halts MDNR": "Yes" if tr.halts_at_mdnr else "No (Non-Stop)",
                         "Delay (m)": tr.delay_min,
                         "ETA Fatak": tr.eta_crossing.strftime("%H:%M:%S"),
                         "Gate Closes": tr.close_start.strftime("%H:%M:%S"),
                         "Gate Opens": tr.close_end.strftime("%H:%M:%S"),
+                        "Dir": tr.direction.value,
                         "Source": "Live (irctc.dev)" if getattr(tr, "has_live_anchor", False) else "Scheduled",
-                        "Live Location": getattr(tr, "current_location_label", None) or "—",
-                        "API / NTES Updated": _format_freshness_summary(tr, status.evaluated_at),
-                        "Confidence": tr.confidence.value,
                     }
                 )
         if detail_rows:
@@ -899,7 +942,7 @@ def main() -> None:
         for r in runs:
             if r.corridor_status not in ("ON_CORRIDOR", "APPROACHING"):
                 continue
-            win = compute_closure_window(r, status.crossing)
+            win = compute_closure_window(r, status.crossing, now=status.evaluated_at)
             sort_dt = win.eta_crossing if win is not None else min(
                 dt for stop in r.station_times.values() for dt in stop.values()
             )
@@ -916,7 +959,7 @@ def main() -> None:
                 "Km from GZB": r.current_km_from_gzb if r.current_km_from_gzb is not None else "—",
                 "Delay (m)": r.delay_min,
                 "Live Location": getattr(r, "current_location_label", None) or "—",
-                "NTES Updated": _format_age_label(getattr(r, "ntes_last_updated", None), status.evaluated_at) or "—",
+                "NTES Updated": _format_ntes_updated_cell(r, status.evaluated_at),
             }
             for _, r, eta_dt in active_with_eta
         ]
@@ -957,6 +1000,12 @@ def main() -> None:
                 _render_mobile_table(seg_rows, max_height_px=420)
             else:
                 st.write(road_traffic.summary)
+
+    freshness_note = _pick_banner_freshness(status, runs) if mode == "live_api" else ""
+    if freshness_note:
+        st.info(f"Telemetry: {status.telemetry_source} | {freshness_note} — {status.disclaimer}")
+    else:
+        st.info(f"Telemetry: {status.telemetry_source} — {status.disclaimer}")
 
     st.subheader("Corridor & Fatak Map")
     next_blk_start = status.next_block.start.strftime("%H:%M") if status.next_block else ""

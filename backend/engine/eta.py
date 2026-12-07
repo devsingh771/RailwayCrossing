@@ -10,6 +10,8 @@ from backend.config import (
     DEFAULT_NONSTOP_MAX_CORRIDOR_MIN,
     MDNR_TO_FATAK_OFFSET_SEC,
     NONSTOP_MAX_CORRIDOR_MIN_BY_CATEGORY,
+    NTES_STALE_LOW_AGE_MIN,
+    NTES_STALE_MEDIUM_AGE_MIN,
 )
 from backend.models import ClosureWindow, ConfidenceLevel, Crossing, Direction, TrainRun
 
@@ -21,9 +23,26 @@ def _pick_time(stop_times: dict[str, datetime] | None, prefer: str) -> datetime 
     return stop_times.get(prefer) or stop_times.get(other)
 
 
+def _cap_confidence_for_stale_ntes(
+    confidence: ConfidenceLevel,
+    train: TrainRun,
+    now: datetime | None,
+) -> ConfidenceLevel:
+    """Downgrade confidence when NTES lastUpdated is stale (>20m -> max MEDIUM, >40m -> LOW)."""
+    if now is None or train.ntes_last_updated is None:
+        return confidence
+    ntes_age_min = (now - train.ntes_last_updated).total_seconds() / 60.0
+    if ntes_age_min > NTES_STALE_LOW_AGE_MIN:
+        return ConfidenceLevel.LOW
+    if ntes_age_min > NTES_STALE_MEDIUM_AGE_MIN and confidence == ConfidenceLevel.HIGH:
+        return ConfidenceLevel.MEDIUM
+    return confidence
+
+
 def compute_closure_window(
     train: TrainRun,
     crossing: Crossing,
+    now: datetime | None = None,
 ) -> ClosureWindow | None:
     """Compute crossing ETA and [close_start, close_end] interval for a single train run."""
     clearance_sec = CLEARANCE_SEC_BY_CATEGORY.get(train.category, DEFAULT_CLEARANCE_SEC)
@@ -37,7 +56,11 @@ def compute_closure_window(
     if train.eta_crossing_override is not None:
         eta = train.eta_crossing_override
         tier = "TIER_1_FLANKING" if train.halts_at_mdnr else "TIER_2_ANCHOR"
-        confidence = ConfidenceLevel.HIGH if train.halts_at_mdnr else ConfidenceLevel.MEDIUM
+        confidence = _cap_confidence_for_stale_ntes(
+            ConfidenceLevel.HIGH if train.halts_at_mdnr else ConfidenceLevel.MEDIUM,
+            train,
+            now,
+        )
         return ClosureWindow(
             train_no=train.train_no,
             train_name=train.name,
@@ -74,7 +97,11 @@ def compute_closure_window(
             close_start = eta - t_pre
             close_end = eta + t_post
 
-        confidence = ConfidenceLevel.HIGH if train.has_live_anchor else ConfidenceLevel.MEDIUM
+        confidence = _cap_confidence_for_stale_ntes(
+            ConfidenceLevel.HIGH if train.has_live_anchor else ConfidenceLevel.MEDIUM,
+            train,
+            now,
+        )
         return ClosureWindow(
             train_no=train.train_no,
             train_name=train.name,
@@ -117,7 +144,11 @@ def compute_closure_window(
     if raw_duration.total_seconds() <= 0:
         return None
 
-    confidence = ConfidenceLevel.MEDIUM if train.has_live_anchor else ConfidenceLevel.LOW
+    confidence = _cap_confidence_for_stale_ntes(
+        ConfidenceLevel.MEDIUM if train.has_live_anchor else ConfidenceLevel.LOW,
+        train,
+        now,
+    )
     return ClosureWindow(
         train_no=train.train_no,
         train_name=train.name,

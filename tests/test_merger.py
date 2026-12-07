@@ -180,3 +180,47 @@ def test_next_closure_summary_shows_single_vs_merged_and_duration() -> None:
     assert st_soon.state == CrossingState.CLOSING_SOON
     assert "merged closure (2 trains)" in st_soon.summary
     assert f"till {st_soon.next_block.end.strftime('%H:%M')}" in st_soon.summary
+
+
+def test_stale_ntes_downgrades_confidence_and_flags_summary() -> None:
+    from backend.engine.eta import compute_closure_window
+    from backend.models import TrainRun
+
+    crossing = get_primary_crossing()
+    now = datetime(2026, 12, 3, 14, 0, tzinfo=IST)
+    dep = datetime(2026, 12, 3, 14, 25, tzinfo=IST)
+
+    def _live_halting_train(train_no: str, ntes_age_min: int) -> TrainRun:
+        return TrainRun(
+            train_no=train_no,
+            name="Test Exp",
+            category="EXPRESS",
+            direction=Direction.NORTH,
+            halts_at_mdnr=True,
+            delay_min=0,
+            station_times={"MDNR": {"arr": dep, "dep": dep + timedelta(minutes=1)}},
+            corridor_status="UPCOMING",
+            has_live_anchor=True,
+            ntes_last_updated=now - timedelta(minutes=ntes_age_min),
+        )
+
+    # 1. Fresh NTES (10m <= 20m) -> HIGH confidence, no warning
+    t_fresh = _live_halting_train("14682", 10)
+    assert compute_closure_window(t_fresh, crossing, now=now).confidence == ConfidenceLevel.HIGH
+    st_fresh = evaluate_crossing_state(crossing, [t_fresh], now, "irctc.dev", 0)
+    assert st_fresh.confidence == ConfidenceLevel.HIGH
+    assert "⚠️ NTES" not in st_fresh.summary
+
+    # 2. Stale NTES (26m > 20m) -> capped at MEDIUM, banner flags warning
+    t_med = _live_halting_train("14682", 26)
+    assert compute_closure_window(t_med, crossing, now=now).confidence == ConfidenceLevel.MEDIUM
+    st_med = evaluate_crossing_state(crossing, [t_med], now, "irctc.dev", 0)
+    assert st_med.confidence == ConfidenceLevel.MEDIUM
+    assert "⚠️ NTES 26m old — train position may be delayed further" in st_med.summary
+
+    # 3. Very stale NTES (45m > 40m) -> capped at LOW even when halting/live or merged with fresh train
+    t_low = _live_halting_train("14522", 45)
+    assert compute_closure_window(t_low, crossing, now=now).confidence == ConfidenceLevel.LOW
+    st_low = evaluate_crossing_state(crossing, [t_fresh, t_low], now, "irctc.dev", 0)
+    assert st_low.confidence == ConfidenceLevel.LOW
+    assert "⚠️ NTES 45m old — train position may be delayed further" in st_low.summary

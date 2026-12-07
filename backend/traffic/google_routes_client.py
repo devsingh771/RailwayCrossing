@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -187,6 +187,17 @@ class _DirectionEval:
     segments: list[TrafficSegment]
 
 
+def _format_traffic_updated_label(age_sec: int, last_updated_at: datetime) -> str:
+    """Format concise relative + IST timestamp for when traffic was last fetched."""
+    if age_sec < 60:
+        ago = "just now"
+    elif age_sec < 3600:
+        ago = f"{age_sec // 60}m ago"
+    else:
+        ago = f"{age_sec // 3600}h {(age_sec % 3600) // 60}m ago"
+    return f"Updated {ago} ({last_updated_at.strftime('%H:%M IST')})"
+
+
 class GoogleRoutesTrafficProvider:
     """Queries Google Maps Routes API (computeRoutes) across Latifpur Tibra Road fatak."""
 
@@ -355,7 +366,7 @@ class GoogleRoutesTrafficProvider:
         api_key: str,
         crossing_state: CrossingState,
         force_refresh: bool = False,
-    ) -> tuple[dict[str, dict], bool]:
+    ) -> tuple[dict[str, dict], bool, int]:
         specs = self._direction_specs()
         needed_labels = {lbl for lbl, _, _ in specs}
         now_epoch = time.time()
@@ -367,7 +378,8 @@ class GoogleRoutesTrafficProvider:
                 prev_entry, crossing_state, needed_labels, now_epoch
             ):
                 assert prev_entry is not None
-                return {lbl: prev_entry.directions[lbl] for lbl in needed_labels}, True
+                age_sec = max(0, int(round(now_epoch - prev_entry.fetched_epoch)))
+                return {lbl: prev_entry.directions[lbl] for lbl in needed_labels}, True, age_sec
 
         directions: dict[str, dict] = {}
         if len(specs) == 1:
@@ -398,7 +410,7 @@ class GoogleRoutesTrafficProvider:
         with self._lock:
             self._cached = entry
             self._save_persisted(entry)
-        return directions, False
+        return directions, False, 0
 
     def _build_segments(
         self,
@@ -548,7 +560,7 @@ class GoogleRoutesTrafficProvider:
             )
 
         try:
-            directions_payloads, from_cache = self._fetch_routes(
+            directions_payloads, from_cache, age_sec = self._fetch_routes(
                 api_key=resolved_key,
                 crossing_state=crossing_state,
                 force_refresh=force_refresh,
@@ -609,23 +621,14 @@ class GoogleRoutesTrafficProvider:
         all_segments = [seg for d in dir_evals for seg in d.segments]
         any_detour = any(d.detour_detected for d in dir_evals)
 
+        last_updated_at = now - timedelta(seconds=age_sec)
+        updated_lbl = _format_traffic_updated_label(age_sec, last_updated_at)
+        cache_mode = "Cached" if from_cache else "Live"
         if crossing_state in _ACTIVE_GATE_STATES:
             ttl_min = round(self.active_ttl_sec / 60)
-            poll_desc = f"{ttl_min}m active"
-        elif crossing_state == CrossingState.CLEAR_OPEN and self.idle_ttl_sec <= 0:
-            recheck_min = round(self.clear_open_recheck_sec / 60)
-            stage = self._cached.clear_open_stage if self._cached else 1
-            poll_desc = (
-                f"Clear Open ({recheck_min}m follow-up pending)"
-                if stage < 2 and self.clear_open_recheck_sec > 0
-                else "Clear Open (done)"
-            )
-        elif self.idle_ttl_sec <= 0:
-            poll_desc = "once on state change"
+            source_label = f"Google Routes API ({cache_mode} {ttl_min}m active · {updated_lbl})"
         else:
-            poll_desc = f"{round(self.idle_ttl_sec / 60)}m idle"
-        cache_mode = f"Cached {poll_desc}" if from_cache else f"Live {poll_desc}"
-        source_label = f"Google Routes API ({cache_mode})"
+            source_label = f"Google Routes API ({cache_mode} · {updated_lbl})"
 
         dir_parts: list[str] = []
         for d in dir_evals:
@@ -655,6 +658,7 @@ class GoogleRoutesTrafficProvider:
             tile_y=tile_y,
             source=source_label,
             evaluated_at=now,
+            last_updated_at=last_updated_at,
             summary=summary,
             segments=all_segments,
         )

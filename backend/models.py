@@ -187,6 +187,7 @@ class RoadTrafficStatus(BaseModel):
     tile_y: int = 0
     source: str
     evaluated_at: datetime
+    last_updated_at: Optional[datetime] = None
     summary: str
     segments: list[TrafficSegment] = Field(default_factory=list)
 

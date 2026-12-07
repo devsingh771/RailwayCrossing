@@ -8,6 +8,8 @@ from backend.config import (
     CLOSING_SOON_WINDOW_SEC,
     LOOKAHEAD_HOURS,
     MERGE_GAP_SEC,
+    NTES_STALE_LOW_AGE_MIN,
+    NTES_STALE_MEDIUM_AGE_MIN,
     OPENED_RECENTLY_WINDOW_SEC,
     STALE_FEED_SEC,
 )
@@ -40,15 +42,51 @@ def _ceil_min(seconds: int) -> int:
     return max(1, (max(0, seconds) + 59) // 60)
 
 
-def _overall_confidence(blocks: list[MergedClosureBlock], is_stale: bool) -> ConfidenceLevel:
+def _max_stale_ntes_age_min(block: MergedClosureBlock | None, now: datetime | None) -> int | None:
+    """Return worst NTES age (whole minutes) if any train in `block` has NTES age > 20m."""
+    if block is None or now is None:
+        return None
+    max_age_sec: float | None = None
+    for tr in block.trains:
+        if tr.ntes_last_updated is None:
+            continue
+        age_sec = (now - tr.ntes_last_updated).total_seconds()
+        if age_sec / 60.0 > NTES_STALE_MEDIUM_AGE_MIN:
+            if max_age_sec is None or age_sec > max_age_sec:
+                max_age_sec = age_sec
+    return int(max_age_sec // 60) if max_age_sec is not None else None
+
+
+def _format_stale_ntes_warning(block: MergedClosureBlock | None, now: datetime) -> str:
+    age_min = _max_stale_ntes_age_min(block, now)
+    if age_min is None:
+        return ""
+    return f" · ⚠️ NTES {age_min}m old — train position may be delayed further"
+
+
+def _overall_confidence(
+    blocks: list[MergedClosureBlock],
+    is_stale: bool,
+    now: datetime | None = None,
+) -> ConfidenceLevel:
     if is_stale or not blocks:
         return ConfidenceLevel.LOW if is_stale else ConfidenceLevel.MEDIUM
-    target_trains = blocks[0].trains
+    target_block = blocks[0]
+    target_trains = target_block.trains
     if all(t.confidence == ConfidenceLevel.HIGH for t in target_trains):
-        return ConfidenceLevel.HIGH
-    if any(t.confidence in (ConfidenceLevel.HIGH, ConfidenceLevel.MEDIUM) for t in target_trains):
-        return ConfidenceLevel.MEDIUM
-    return ConfidenceLevel.LOW
+        conf = ConfidenceLevel.HIGH
+    elif any(t.confidence in (ConfidenceLevel.HIGH, ConfidenceLevel.MEDIUM) for t in target_trains):
+        conf = ConfidenceLevel.MEDIUM
+    else:
+        conf = ConfidenceLevel.LOW
+
+    stale_age_min = _max_stale_ntes_age_min(target_block, now)
+    if stale_age_min is not None:
+        if stale_age_min > NTES_STALE_LOW_AGE_MIN:
+            return ConfidenceLevel.LOW
+        if stale_age_min > NTES_STALE_MEDIUM_AGE_MIN and conf == ConfidenceLevel.HIGH:
+            return ConfidenceLevel.MEDIUM
+    return conf
 
 
 def evaluate_crossing_state(
@@ -68,7 +106,7 @@ def evaluate_crossing_state(
 
     windows: list[ClosureWindow] = []
     for train in trains:
-        win = compute_closure_window(train, crossing)
+        win = compute_closure_window(train, crossing, now=now)
         if win is None:
             continue
         if win.close_end >= recent_cutoff and win.close_start <= horizon_end:
@@ -90,6 +128,7 @@ def evaluate_crossing_state(
     confidence = _overall_confidence(
         [active_block] if active_block else upcoming_blocks,
         is_stale=is_stale,
+        now=now,
     )
 
     if is_stale:
@@ -129,6 +168,7 @@ def evaluate_crossing_state(
                 f"Gate likely CLOSED{cluster_note} · Opens in ~{mins} min "
                 f"(till {active_block.end.strftime('%H:%M')}, ~{dur_min} min total) · "
                 f"Trains: {_format_train_list(active_block)}"
+                f"{_format_stale_ntes_warning(active_block, now)}"
             ),
         )
 
@@ -150,6 +190,7 @@ def evaluate_crossing_state(
                     f"Closing in ~{mins} min (at {next_block.start.strftime('%H:%M')}, "
                     f"{_format_closure_type_and_duration(next_block)}) · "
                     f"Approaching: {_format_train_list(next_block)}"
+                    f"{_format_stale_ntes_warning(next_block, now)}"
                 ),
             )
 
@@ -164,6 +205,7 @@ def evaluate_crossing_state(
                 f" · Next closure at {next_block.start.strftime('%H:%M')} "
                 f"(in ~{mins_to_next} min · {_format_closure_type_and_duration(next_block)}: "
                 f"{_format_train_list(next_block)})"
+                f"{_format_stale_ntes_warning(next_block, now)}"
             )
         return CrossingStatusResponse(
             crossing=crossing,
@@ -198,6 +240,7 @@ def evaluate_crossing_state(
                 f"Clear Open · Next closure at {next_block.start.strftime('%H:%M')} "
                 f"(in ~{mins_away} min · {_format_closure_type_and_duration(next_block)}: "
                 f"{_format_train_list(next_block)})"
+                f"{_format_stale_ntes_warning(next_block, now)}"
             ),
         )
 

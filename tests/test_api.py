@@ -315,7 +315,7 @@ def test_ui_traffic_color_remapping() -> None:
     from datetime import datetime
     from backend.config import IST
     from backend.models import RoadTrafficStatus, TrafficLevel
-    from frontend.app import _format_traffic_ui_summary, _get_traffic_style
+    from frontend.app import _format_traffic_source_html, _format_traffic_ui_summary, _get_traffic_style
 
     assert _get_traffic_style(TrafficLevel.GREEN)["badge"] == "GREEN TRAFFIC"
     assert _get_traffic_style(TrafficLevel.YELLOW)["badge"] == "GREEN TRAFFIC"
@@ -348,3 +348,63 @@ def test_ui_traffic_color_remapping() -> None:
     )
     assert _format_traffic_ui_summary(sample_yellow).startswith("Green Traffic ·")
     assert _format_traffic_ui_summary(sample_deep_red).startswith("Red Traffic ·")
+
+    src_html = _format_traffic_source_html("Google Routes API (Cached · Updated 2m ago (16:54 IST))")
+    assert "#ffc107" in src_html
+    assert ">Updated 2m ago (16:54 IST)</span>)" in src_html
+
+
+def test_ui_stale_ntes_warning_rendering() -> None:
+    from datetime import datetime, timedelta
+    from backend.config import IST
+    from backend.models import ClosureWindow, ConfidenceLevel, Direction
+    from frontend.app import (
+        _format_freshness_summary,
+        _format_ntes_updated_cell,
+        _format_summary_html,
+        _stale_ntes_age_min,
+    )
+
+    now = datetime(2026, 12, 7, 16, 35, tzinfo=IST)
+    summary = (
+        "Clear Open · Next closure at 16:50 (in ~15 min · single closure, ~9 min closure (till 16:59): "
+        "14682 Test Exp (N)) · ⚠️ NTES 26m old — train position may be delayed further"
+    )
+    rendered = _format_summary_html(summary)
+    assert "#dc3545" in rendered
+    assert "#d97706" in rendered
+    assert "⚠️ NTES 26m old" in rendered
+
+    win = ClosureWindow(
+        train_no="14682",
+        train_name="Test Exp",
+        category="EXPRESS",
+        direction=Direction.NORTH,
+        halts_at_mdnr=True,
+        delay_min=0,
+        eta_crossing=now + timedelta(minutes=20),
+        close_start=now + timedelta(minutes=12),
+        close_end=now + timedelta(minutes=21),
+        tier="TIER_1_FLANKING",
+        confidence=ConfidenceLevel.MEDIUM,
+        has_live_anchor=True,
+        ntes_last_updated=now - timedelta(minutes=26),
+    )
+    assert _stale_ntes_age_min(win, now) == 26
+    freshness = _format_freshness_summary(win, now)
+    assert "⚠️ NTES updated 26m ago" in freshness
+    assert "(stale)" in freshness
+
+    ntes_cell_stale = _format_ntes_updated_cell(win, now)
+    assert ntes_cell_stale.startswith("⚠️ 26m ago")
+    assert "(stale)" in ntes_cell_stale
+    assert "API updated" not in ntes_cell_stale
+    assert "Polled" not in ntes_cell_stale
+
+    win.ntes_last_updated = now - timedelta(minutes=5)
+    ntes_cell_fresh = _format_ntes_updated_cell(win, now)
+    assert ntes_cell_fresh.startswith("5m ago")
+    assert "⚠️" not in ntes_cell_fresh
+
+    win.ntes_last_updated = None
+    assert _format_ntes_updated_cell(win, now) == "—"

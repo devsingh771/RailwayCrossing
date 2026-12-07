@@ -589,24 +589,26 @@ def test_google_clear_open_once_and_active_10m_polling(tmp_path) -> None:
         # 4) Transitions to CLEAR_OPEN -> Check #1 immediately
         r_clear_1 = gp.get_fatak_traffic(crossing, now, crossing_state=CrossingState.CLEAR_OPEN)
         assert mock_post.call_count == 3
-        assert "10m follow-up pending" in r_clear_1.source
+        assert "follow-up pending" not in r_clear_1.source
+        assert "Live · Updated just now" in r_clear_1.source
 
         # 5) 5 minutes later (< 600s) still CLEAR_OPEN -> cached
         fake_clock[0] += 300.0
-        gp.get_fatak_traffic(crossing, now, crossing_state=CrossingState.CLEAR_OPEN)
+        r_clear_mid = gp.get_fatak_traffic(crossing, now, crossing_state=CrossingState.CLEAR_OPEN)
         assert mock_post.call_count == 3
+        assert "Cached · Updated 5m ago" in r_clear_mid.source
 
         # 6) 10+ minutes after entering CLEAR_OPEN -> Check #2 (once)
         fake_clock[0] += 301.0
         r_clear_2 = gp.get_fatak_traffic(crossing, now, crossing_state=CrossingState.CLEAR_OPEN)
         assert mock_post.call_count == 4
-        assert "Clear Open (done)" in r_clear_2.source
+        assert "Live · Updated just now" in r_clear_2.source
 
         # 7) 3 hours later (10800s) still CLEAR_OPEN -> NEVER re-checks on interval
         fake_clock[0] += 10800.0
         r_clear_later = gp.get_fatak_traffic(crossing, now, crossing_state=CrossingState.CLEAR_OPEN)
         assert mock_post.call_count == 4
-        assert "Cached Clear Open (done)" in r_clear_later.source
+        assert "Cached · Updated 3h 0m ago" in r_clear_later.source
 
         # 8) Explicit Refresh Now (force_refresh=True) -> refreshes immediately
         gp.get_fatak_traffic(crossing, now, crossing_state=CrossingState.CLEAR_OPEN, force_refresh=True)
