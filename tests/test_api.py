@@ -290,3 +290,22 @@ def test_next_state_transition_dt_covers_all_states() -> None:
     runs_o, src_o, age_o = sim.get_corridor_trains(now=wake_open)
     st_opened = evaluate_crossing_state(crossing, runs_o, wake_open, src_o, age_o)
     assert st_opened.state.value == "OPENED_RECENTLY"
+
+
+def test_mobile_table_html_scroll_and_escaping() -> None:
+    from frontend.app import _build_mobile_table_html, _get_master_chart_df
+
+    assert _build_mobile_table_html([]) == ""
+
+    short_html = _build_mobile_table_html(
+        [{"Train No": "14682", "Name": "Superfast <Test>", "Delay": None}],
+        max_height_px=420,
+    )
+    assert 'class="fatak-table-wrap"' in short_html
+    assert "overflow-y:visible;" in short_html
+    assert "Superfast &lt;Test&gt;" in short_html
+    assert "<td>—</td>" in short_html
+
+    master_html = _build_mobile_table_html(_get_master_chart_df(), max_height_px=440)
+    assert "max-height:440px; overflow-y:auto;" in master_html
+    assert "<table class=\"fatak-table\">" in master_html

@@ -564,6 +564,46 @@ def _get_master_chart_df() -> pd.DataFrame:
     return pd.DataFrame(chart_rows)
 
 
+def _build_mobile_table_html(
+    data: pd.DataFrame | list[dict[str, object]],
+    max_height_px: int | None = None,
+) -> str:
+    """Build a native HTML scrollable table string (avoids Streamlit canvas dataframe glitches on mobile)."""
+    df = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    if df.empty:
+        return ""
+    headers_html = "".join(f"<th>{html.escape(str(col))}</th>" for col in df.columns)
+    rows_html_parts: list[str] = []
+    for row in df.itertuples(index=False, name=None):
+        cells = "".join(
+            f"<td>{html.escape('—' if val is None or (isinstance(val, float) and pd.isna(val)) else str(val))}</td>"
+            for val in row
+        )
+        rows_html_parts.append(f"<tr>{cells}</tr>")
+    rows_html = "".join(rows_html_parts)
+    use_vscroll = max_height_px is not None and len(df) > 10
+    wrap_style = (
+        f"max-height:{max_height_px}px; overflow-y:auto;"
+        if use_vscroll
+        else "overflow-y:visible;"
+    )
+    return (
+        f'<div class="fatak-table-wrap" style="{wrap_style}">'
+        f'<table class="fatak-table"><thead><tr>{headers_html}</tr></thead>'
+        f"<tbody>{rows_html}</tbody></table></div>"
+    )
+
+
+def _render_mobile_table(
+    data: pd.DataFrame | list[dict[str, object]],
+    max_height_px: int | None = None,
+) -> None:
+    """Render a native HTML scrollable table with mobile touch-scroll support."""
+    table_html = _build_mobile_table_html(data, max_height_px=max_height_px)
+    if table_html:
+        st.markdown(table_html, unsafe_allow_html=True)
+
+
 def _format_age_label(dt: datetime | None, ref_dt: datetime) -> str:
     """Format a timestamp's age relative to `ref_dt` as 'just now' or 'Xm ago (HH:MM)'."""
     if dt is None:
@@ -644,6 +684,66 @@ def main() -> None:
         <style>
         html, body, .stApp, [data-testid="stAppViewContainer"] {
             overscroll-behavior-y: contain !important;
+        }
+        .fatak-table-wrap {
+            width: 100%;
+            max-width: 100%;
+            overflow-x: auto;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior-x: contain;
+            touch-action: pan-x pan-y;
+            border: 1px solid #2d333b;
+            border-radius: 8px;
+            background: #0e1117;
+        }
+        .fatak-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+            line-height: 1.4;
+            color: #fafafa;
+        }
+        .fatak-table th {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background: #1b1f24;
+            color: #cbd5e1;
+            font-weight: 600;
+            text-align: left;
+            padding: 9px 11px;
+            border-bottom: 1px solid #30363d;
+            white-space: nowrap;
+        }
+        .fatak-table td {
+            padding: 8px 11px;
+            border-bottom: 1px solid #21262d;
+            white-space: nowrap;
+            vertical-align: top;
+        }
+        .fatak-table tbody tr:nth-child(even) {
+            background: #14181f;
+        }
+        .fatak-table tbody tr:hover {
+            background: #1f2630;
+        }
+        @media (max-width: 768px) {
+            .fatak-table {
+                font-size: 12px;
+            }
+            .fatak-table th, .fatak-table td {
+                padding: 7px 9px;
+            }
+            [data-baseweb="tab-list"] {
+                flex-wrap: wrap !important;
+                gap: 4px 10px !important;
+            }
+            [data-baseweb="tab-list"] button {
+                padding-top: 6px !important;
+                padding-bottom: 6px !important;
+                font-size: 13px !important;
+            }
         }
         </style>
         """,
@@ -751,7 +851,7 @@ def main() -> None:
                     }
                 )
         if detail_rows:
-            st.dataframe(pd.DataFrame(detail_rows), use_container_width=True, hide_index=True)
+            _render_mobile_table(detail_rows, max_height_px=420)
         else:
             st.write("No trains in the current lookahead window.")
 
@@ -782,7 +882,7 @@ def main() -> None:
             for _, r, eta_dt in active_with_eta
         ]
         if active_rows:
-            st.dataframe(pd.DataFrame(active_rows), use_container_width=True, hide_index=True)
+            _render_mobile_table(active_rows, max_height_px=420)
         else:
             st.write("No trains currently approaching or on the GZB–MTC corridor.")
 
@@ -790,7 +890,7 @@ def main() -> None:
         st.caption(
             "Excludes Namo Bharat RRTS (elevated viaduct) and Meerut trains via Hapur (14511/14512 Nauchandi, 14163/14164 Sangam)."
         )
-        st.dataframe(_get_master_chart_df(), use_container_width=True, hide_index=True)
+        _render_mobile_table(_get_master_chart_df(), max_height_px=440)
 
     with tab4:
         if road_traffic is None:
@@ -815,7 +915,7 @@ def main() -> None:
                     }
                     for s in road_traffic.segments
                 ]
-                st.dataframe(pd.DataFrame(seg_rows), use_container_width=True, hide_index=True)
+                _render_mobile_table(seg_rows, max_height_px=420)
             else:
                 st.write(road_traffic.summary)
 
