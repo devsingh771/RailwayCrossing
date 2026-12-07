@@ -309,3 +309,42 @@ def test_mobile_table_html_scroll_and_escaping() -> None:
     master_html = _build_mobile_table_html(_get_master_chart_df(), max_height_px=440)
     assert "max-height:440px; overflow-y:auto;" in master_html
     assert "<table class=\"fatak-table\">" in master_html
+
+
+def test_ui_traffic_color_remapping() -> None:
+    from datetime import datetime
+    from backend.config import IST
+    from backend.models import RoadTrafficStatus, TrafficLevel
+    from frontend.app import _format_traffic_ui_summary, _get_traffic_style
+
+    assert _get_traffic_style(TrafficLevel.GREEN)["badge"] == "GREEN TRAFFIC"
+    assert _get_traffic_style(TrafficLevel.YELLOW)["badge"] == "GREEN TRAFFIC"
+    assert _get_traffic_style(TrafficLevel.RED)["badge"] == "YELLOW TRAFFIC"
+    assert _get_traffic_style(TrafficLevel.DEEP_RED)["badge"] == "RED TRAFFIC"
+    assert _get_traffic_style(TrafficLevel.UNKNOWN)["badge"] == "UNKNOWN TRAFFIC"
+
+    now = datetime(2026, 12, 7, 12, 45, tzinfo=IST)
+    sample_yellow = RoadTrafficStatus(
+        status=TrafficLevel.YELLOW,
+        label="Yellow Traffic",
+        color_hex="#ffc107",
+        tile_z=14,
+        tile_x=11722,
+        tile_y=6811,
+        source="Google Routes API",
+        evaluated_at=now,
+        summary="Yellow Traffic · W→E 90s/60s (1.50x)",
+    )
+    sample_deep_red = RoadTrafficStatus(
+        status=TrafficLevel.DEEP_RED,
+        label="Deep Red Traffic",
+        color_hex="#7f0000",
+        tile_z=14,
+        tile_x=11722,
+        tile_y=6811,
+        source="Google Routes API",
+        evaluated_at=now,
+        summary="Deep Red Traffic · W→E 250s/60s (4.17x)",
+    )
+    assert _format_traffic_ui_summary(sample_yellow).startswith("Green Traffic ·")
+    assert _format_traffic_ui_summary(sample_deep_red).startswith("Red Traffic ·")

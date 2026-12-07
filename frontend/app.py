@@ -75,18 +75,58 @@ def _get_state_style(state: object) -> dict[str, str]:
     return STATE_STYLES.get(key, STATE_STYLES["UNKNOWN"])
 
 
+# UI display remapping: API GREEN/YELLOW -> Green, API RED -> Yellow, API DEEP_RED -> Red
+_GREEN_TRAFFIC_STYLE: dict[str, str] = {
+    "bg": "#0f5132",
+    "border": "#198754",
+    "badge": "GREEN TRAFFIC",
+    "label": "Green Traffic",
+    "map_color": "#198754",
+}
+_YELLOW_TRAFFIC_STYLE: dict[str, str] = {
+    "bg": "#664d03",
+    "border": "#ffc107",
+    "badge": "YELLOW TRAFFIC",
+    "label": "Yellow Traffic",
+    "map_color": "#ffc107",
+}
+_RED_TRAFFIC_STYLE: dict[str, str] = {
+    "bg": "#842029",
+    "border": "#dc3545",
+    "badge": "RED TRAFFIC",
+    "label": "Red Traffic",
+    "map_color": "#dc3545",
+}
+_UNKNOWN_TRAFFIC_STYLE: dict[str, str] = {
+    "bg": "#41464b",
+    "border": "#6c757d",
+    "badge": "UNKNOWN TRAFFIC",
+    "label": "Unknown Traffic",
+    "map_color": "#6c757d",
+}
+
 TRAFFIC_STYLES: dict[str, dict[str, str]] = {
-    TrafficLevel.GREEN.value: {"bg": "#0f5132", "border": "#198754", "badge": "GREEN TRAFFIC", "map_color": "#198754"},
-    TrafficLevel.YELLOW.value: {"bg": "#664d03", "border": "#ffc107", "badge": "YELLOW TRAFFIC", "map_color": "#ffc107"},
-    TrafficLevel.RED.value: {"bg": "#842029", "border": "#dc3545", "badge": "RED TRAFFIC", "map_color": "#dc3545"},
-    TrafficLevel.DEEP_RED.value: {"bg": "#4a000d", "border": "#8b0000", "badge": "DEEP RED TRAFFIC", "map_color": "#7f0000"},
-    TrafficLevel.UNKNOWN.value: {"bg": "#41464b", "border": "#6c757d", "badge": "UNKNOWN TRAFFIC", "map_color": "#6c757d"},
+    TrafficLevel.GREEN.value: _GREEN_TRAFFIC_STYLE,
+    TrafficLevel.YELLOW.value: _GREEN_TRAFFIC_STYLE,
+    TrafficLevel.RED.value: _YELLOW_TRAFFIC_STYLE,
+    TrafficLevel.DEEP_RED.value: _RED_TRAFFIC_STYLE,
+    TrafficLevel.UNKNOWN.value: _UNKNOWN_TRAFFIC_STYLE,
 }
 
 
 def _get_traffic_style(level: object) -> dict[str, str]:
     key = level.value if hasattr(level, "value") else str(level)
     return TRAFFIC_STYLES.get(key, TRAFFIC_STYLES[TrafficLevel.UNKNOWN.value])
+
+
+def _format_traffic_ui_summary(road_traffic: RoadTrafficStatus) -> str:
+    """Align the leading API traffic color label in summary with the remapped UI color."""
+    t_style = _get_traffic_style(road_traffic.status)
+    return re.sub(
+        r"^(?:Deep Red|Red|Yellow|Green)\s+Traffic\b",
+        t_style["label"],
+        road_traffic.summary,
+    )
 
 
 def _fetch_from_backend_or_local(
@@ -479,7 +519,7 @@ def _state_transition_watcher() -> None:
 
 
 def _render_fatak_traffic_card(road_traffic: RoadTrafficStatus | None) -> None:
-    """Render color-coded Fatak Road traffic banner (Green, Yellow, Red, Deep Red)."""
+    """Render color-coded Fatak Road traffic banner (Green, Yellow, Red)."""
     if road_traffic is None:
         return
     t_style = _get_traffic_style(road_traffic.status)
@@ -494,7 +534,7 @@ def _render_fatak_traffic_card(road_traffic: RoadTrafficStatus | None) -> None:
         if road_traffic.distance_meters is not None
         else f"Tile {road_traffic.tile_z}/{road_traffic.tile_x}/{road_traffic.tile_y}"
     )
-    summary_escaped = html.escape(road_traffic.summary)
+    summary_escaped = html.escape(_format_traffic_ui_summary(road_traffic))
     source_escaped = html.escape(road_traffic.source)
 
     st.markdown(
@@ -513,10 +553,9 @@ def _render_fatak_traffic_card(road_traffic: RoadTrafficStatus | None) -> None:
               <div style="font-size:14px; opacity:0.95;">{summary_escaped}</div>
             </div>
             <div style="display:flex; gap:6px; flex-wrap:wrap; font-size:11px; font-weight:600;">
-              <span style="background:#198754; color:#fff; padding:3px 8px; border-radius:999px;">Green ≥75%</span>
-              <span style="background:#ffc107; color:#111; padding:3px 8px; border-radius:999px;">Yellow 50–74%</span>
-              <span style="background:#dc3545; color:#fff; padding:3px 8px; border-radius:999px;">Red 25–49%</span>
-              <span style="background:#7f0000; color:#fff; padding:3px 8px; border-radius:999px;">Deep Red &lt;25% / Closed</span>
+              <span style="background:#198754; color:#fff; padding:3px 8px; border-radius:999px;">Green ≥50%</span>
+              <span style="background:#ffc107; color:#111; padding:3px 8px; border-radius:999px;">Yellow 25–49%</span>
+              <span style="background:#dc3545; color:#fff; padding:3px 8px; border-radius:999px;">Red &lt;25% / Closed</span>
             </div>
           </div>
         </div>
