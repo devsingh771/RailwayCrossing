@@ -28,6 +28,13 @@ def _format_train_list(block: MergedClosureBlock) -> str:
     return ", ".join(f"{t.train_no} {t.train_name} ({t.direction.value[0]})" for t in block.trains)
 
 
+def _format_closure_type_and_duration(block: MergedClosureBlock) -> str:
+    """Format whether a closure block is single or merged, plus ~duration and expected reopen time."""
+    dur_min = max(1, round(block.duration_sec / 60))
+    kind = f"merged closure ({block.train_count} trains)" if block.is_merged_cluster else "single closure"
+    return f"{kind}, ~{dur_min} min closure (till {block.end.strftime('%H:%M')})"
+
+
 def _ceil_min(seconds: int) -> int:
     """Round remaining seconds up to whole minutes so banner text matches countdown timer."""
     return max(1, (max(0, seconds) + 59) // 60)
@@ -101,7 +108,12 @@ def evaluate_crossing_state(
     if active_block is not None:
         countdown = max(0, int((active_block.end - now).total_seconds()))
         mins = _ceil_min(countdown)
-        cluster_note = " (merged cluster)" if active_block.is_merged_cluster else ""
+        dur_min = max(1, round(active_block.duration_sec / 60))
+        cluster_note = (
+            f" (merged closure, {active_block.train_count} trains)"
+            if active_block.is_merged_cluster
+            else " (single closure)"
+        )
         return CrossingStatusResponse(
             crossing=crossing,
             state=CrossingState.CLOSED,
@@ -113,7 +125,11 @@ def evaluate_crossing_state(
             active_block=active_block,
             next_block=next_block,
             upcoming_blocks=upcoming_blocks,
-            summary=f"Gate likely CLOSED{cluster_note} · Opens in ~{mins} min · Trains: {_format_train_list(active_block)}",
+            summary=(
+                f"Gate likely CLOSED{cluster_note} · Opens in ~{mins} min "
+                f"(till {active_block.end.strftime('%H:%M')}, ~{dur_min} min total) · "
+                f"Trains: {_format_train_list(active_block)}"
+            ),
         )
 
     if next_block is not None:
@@ -130,7 +146,11 @@ def evaluate_crossing_state(
                 next_change_at=next_block.start,
                 next_block=next_block,
                 upcoming_blocks=upcoming_blocks,
-                summary=f"Closing in ~{mins} min · Approaching: {_format_train_list(next_block)}",
+                summary=(
+                    f"Closing in ~{mins} min (at {next_block.start.strftime('%H:%M')}, "
+                    f"{_format_closure_type_and_duration(next_block)}) · "
+                    f"Approaching: {_format_train_list(next_block)}"
+                ),
             )
 
     if last_recent_block is not None:
@@ -142,7 +162,8 @@ def evaluate_crossing_state(
             mins_to_next = _ceil_min(int((next_block.start - now).total_seconds()))
             next_note = (
                 f" · Next closure at {next_block.start.strftime('%H:%M')} "
-                f"(~{mins_to_next} min: {_format_train_list(next_block)})"
+                f"(in ~{mins_to_next} min · {_format_closure_type_and_duration(next_block)}: "
+                f"{_format_train_list(next_block)})"
             )
         return CrossingStatusResponse(
             crossing=crossing,
@@ -175,7 +196,8 @@ def evaluate_crossing_state(
             upcoming_blocks=upcoming_blocks,
             summary=(
                 f"Clear Open · Next closure at {next_block.start.strftime('%H:%M')} "
-                f"(in ~{mins_away} min: {_format_train_list(next_block)})"
+                f"(in ~{mins_away} min · {_format_closure_type_and_duration(next_block)}: "
+                f"{_format_train_list(next_block)})"
             ),
         )
 

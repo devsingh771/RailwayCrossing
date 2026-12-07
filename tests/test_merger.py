@@ -1,6 +1,6 @@
 """Tests for double-track interval merging and peak-hour cluster handling."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from backend.config import IST
 from backend.data_loader import get_primary_crossing
@@ -133,3 +133,50 @@ def test_clear_open_and_closing_soon_round_minutes_consistently() -> None:
     assert st.state == CrossingState.CLEAR_OPEN
     expected_min = (st.countdown_sec + 59) // 60
     assert f"in ~{expected_min} min" in st.summary
+
+
+def test_next_closure_summary_shows_single_vs_merged_and_duration() -> None:
+    from backend.models import TrainRun
+
+    crossing = get_primary_crossing()
+
+    def _make_train(train_no: str, name: str, direction: Direction, dep_hm: str) -> TrainRun:
+        hh, mm = map(int, dep_hm.split(":"))
+        dt = datetime(2026, 12, 3, hh, mm, tzinfo=IST)
+        return TrainRun(
+            train_no=train_no,
+            name=name,
+            category="EXPRESS",
+            direction=direction,
+            halts_at_mdnr=True,
+            delay_min=0,
+            station_times={"MDNR": {"arr": dt, "dep": dt + timedelta(minutes=1)}},
+            corridor_status="UPCOMING",
+        )
+
+    # 1. Single closure upcoming (CLEAR_OPEN -> Next closure mentions single closure, ~min, till HH:MM)
+    now = datetime(2026, 12, 3, 14, 0, tzinfo=IST)
+    t_single = _make_train("14682", "Jalandhar Exp", Direction.NORTH, "14:20")
+    st_single = evaluate_crossing_state(crossing, [t_single], now, "simulator", 0)
+    assert st_single.state == CrossingState.CLEAR_OPEN
+    assert st_single.next_block is not None and st_single.next_block.is_merged_cluster is False
+    assert "single closure" in st_single.summary
+    assert "min closure" in st_single.summary
+    assert f"till {st_single.next_block.end.strftime('%H:%M')}" in st_single.summary
+
+    # 2. Merged closure upcoming (two trains closing within 90s gap -> merged closure (2 trains))
+    t_m1 = _make_train("14662", "Shalimar Exp", Direction.NORTH, "14:20")
+    t_m2 = _make_train("14522", "Ambala Int", Direction.SOUTH, "14:26")
+    st_merged = evaluate_crossing_state(crossing, [t_m1, t_m2], now, "simulator", 0)
+    assert st_merged.state == CrossingState.CLEAR_OPEN
+    assert st_merged.next_block is not None and st_merged.next_block.is_merged_cluster is True
+    assert "merged closure (2 trains)" in st_merged.summary
+    assert "min closure" in st_merged.summary
+    assert f"till {st_merged.next_block.end.strftime('%H:%M')}" in st_merged.summary
+
+    # 3. CLOSING_SOON also mentions closure type, duration, and reopen time
+    now_soon = datetime(2026, 12, 3, 14, 11, tzinfo=IST)
+    st_soon = evaluate_crossing_state(crossing, [t_m1, t_m2], now_soon, "simulator", 0)
+    assert st_soon.state == CrossingState.CLOSING_SOON
+    assert "merged closure (2 trains)" in st_soon.summary
+    assert f"till {st_soon.next_block.end.strftime('%H:%M')}" in st_soon.summary
