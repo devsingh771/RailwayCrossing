@@ -367,11 +367,12 @@ def test_ui_stale_ntes_warning_rendering() -> None:
 
     now = datetime(2026, 12, 7, 16, 35, tzinfo=IST)
     summary = (
-        "Clear Open · Next closure at 16:50 (in ~15 min · single closure, ~9 min closure (till 16:59): "
+        "Clear Open · Next closure at 16:50 (single closure, ~9 min closure (till 16:59): "
         "14682 Test Exp (N)) · ⚠️ NTES 26m old — train position may be delayed further"
     )
     rendered = _format_summary_html(summary)
-    assert "background:#dc3545;" in rendered and ">16:50 (in ~15 min</span>" in rendered
+    assert "background:#dc3545;" in rendered and ">16:50</span>" in rendered
+    assert "in ~" not in rendered
     assert "background:#2563eb;" in rendered and ">single closure</span>" in rendered
     assert "background:#ffc107;" in rendered and ">~9 min closure (till 16:59)</span>" in rendered
     assert "#d97706" in rendered and "⚠️ NTES 26m old" in rendered

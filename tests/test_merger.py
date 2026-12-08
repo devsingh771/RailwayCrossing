@@ -126,13 +126,22 @@ def test_opened_recently_then_clear_open_and_override() -> None:
 def test_clear_open_and_closing_soon_round_minutes_consistently() -> None:
     crossing = get_primary_crossing()
     sim = SimulatorTelemetryProvider()
-    # 14332 closes at 13:23:30 on Thu (ETA 13:31:30 - 8m); at 13:14:35 remaining is 8m 55s -> ceil = 9 min
+    # 14332 closes at 13:23:30 on Thu (ETA 13:31:30 - 8m); at 13:14:35 remaining is 8m 55s -> countdown_sec=535
     now = datetime(2026, 12, 3, 13, 14, 35, tzinfo=IST)
     runs, src, age = sim.get_corridor_trains(now=now)
     st = evaluate_crossing_state(crossing, runs, now, src, age)
     assert st.state == CrossingState.CLEAR_OPEN
-    expected_min = (st.countdown_sec + 59) // 60
-    assert f"in ~{expected_min} min" in st.summary
+    assert st.countdown_sec == 535
+    assert "Next closure at 13:23" in st.summary
+    assert "(in ~" not in st.summary
+
+    # In CLOSING_SOON (13:19:35, remaining 3m 55s -> ceil = 4 min), summary matches rounded countdown
+    now_soon = datetime(2026, 12, 3, 13, 19, 35, tzinfo=IST)
+    runs_s, src_s, age_s = sim.get_corridor_trains(now=now_soon)
+    st_soon = evaluate_crossing_state(crossing, runs_s, now_soon, src_s, age_s)
+    assert st_soon.state == CrossingState.CLOSING_SOON
+    expected_min = (st_soon.countdown_sec + 59) // 60
+    assert f"Closing in ~{expected_min} min" in st_soon.summary
 
 
 def test_next_closure_summary_shows_single_vs_merged_and_duration() -> None:

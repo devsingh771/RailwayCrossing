@@ -234,7 +234,6 @@ def evaluate_crossing_state(
 
     if next_block is not None:
         sec_until_close = max(0, int((next_block.start - now).total_seconds()))
-        mins_away = _ceil_min(sec_until_close)
         return CrossingStatusResponse(
             crossing=crossing,
             state=CrossingState.CLEAR_OPEN,
@@ -247,7 +246,7 @@ def evaluate_crossing_state(
             upcoming_blocks=upcoming_blocks,
             summary=(
                 f"Clear Open · Next closure at {next_block.start.strftime('%H:%M')} "
-                f"(in ~{mins_away} min · {_format_closure_type_and_duration(next_block)}: "
+                f"({_format_closure_type_and_duration(next_block)}: "
                 f"{_format_train_list(next_block)})"
                 f"{_format_stale_ntes_warning(next_block, now)}"
             ),

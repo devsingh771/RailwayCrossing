@@ -390,7 +390,7 @@ def _format_summary_html(summary: str) -> str:
         highlights = (
             (r"(Opened recently \(~\d+ min ago)", "#198754", "#ffffff"),
             (r"(Clear Open at \d{2}:\d{2})", "#198754", "#ffffff"),
-            (r"\b(\d{2}:\d{2} \(in ~\d+ min)\b", "#dc3545", "#ffffff"),
+            (r"(?<=Next closure at )(\d{2}:\d{2}(?: \(in ~\d+ min)?)", "#dc3545", "#ffffff"),
             (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
             (r"(single closure)", "#2563eb", "#ffffff"),
             (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
