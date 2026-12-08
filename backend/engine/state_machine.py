@@ -37,6 +37,23 @@ def _format_closure_type_and_duration(block: MergedClosureBlock) -> str:
     return f"{kind}, ~{dur_min} min closure (till {block.end.strftime('%H:%M')})"
 
 
+def _format_next_closure_note(
+    next_block: MergedClosureBlock,
+    now: datetime,
+    *,
+    include_remaining_min: bool = False,
+) -> str:
+    prefix = ""
+    if include_remaining_min:
+        mins_to_next = _ceil_min(int((next_block.start - now).total_seconds()))
+        prefix = f"in ~{mins_to_next} min · "
+    return (
+        f"Next closure at {next_block.start.strftime('%H:%M')} "
+        f"({prefix}{_format_closure_type_and_duration(next_block)}: "
+        f"{_format_train_list(next_block)})"
+    )
+
+
 def _ceil_min(seconds: int) -> int:
     """Round remaining seconds up to whole minutes so banner text matches countdown timer."""
     return max(1, (max(0, seconds) + 59) // 60)
@@ -153,14 +170,11 @@ def evaluate_crossing_state(
             if active_block.is_merged_cluster
             else " (single closure)"
         )
-        next_note = ""
-        if next_block is not None:
-            mins_to_next = _ceil_min(int((next_block.start - now).total_seconds()))
-            next_note = (
-                f" · Next closure at {next_block.start.strftime('%H:%M')} "
-                f"(in ~{mins_to_next} min · {_format_closure_type_and_duration(next_block)}: "
-                f"{_format_train_list(next_block)})"
-            )
+        next_note = (
+            f" · {_format_next_closure_note(next_block, now, include_remaining_min=True)}"
+            if next_block is not None
+            else ""
+        )
         return CrossingStatusResponse(
             crossing=crossing,
             state=CrossingState.CLOSED,
@@ -207,15 +221,11 @@ def evaluate_crossing_state(
         clear_open_at = last_recent_block.end + timedelta(seconds=opened_recently_window_sec)
         sec_until_clear = max(0, int((clear_open_at - now).total_seconds()))
         mins_since_open = max(0, int((now - last_recent_block.end).total_seconds()) // 60)
-        next_note = ""
-        if next_block is not None:
-            mins_to_next = _ceil_min(int((next_block.start - now).total_seconds()))
-            next_note = (
-                f" · Next closure at {next_block.start.strftime('%H:%M')} "
-                f"(in ~{mins_to_next} min · {_format_closure_type_and_duration(next_block)}: "
-                f"{_format_train_list(next_block)})"
-                f"{_format_stale_ntes_warning(next_block, now)}"
-            )
+        next_note = (
+            f" · {_format_next_closure_note(next_block, now)}{_format_stale_ntes_warning(next_block, now)}"
+            if next_block is not None
+            else ""
+        )
         return CrossingStatusResponse(
             crossing=crossing,
             state=CrossingState.OPENED_RECENTLY,
@@ -245,9 +255,7 @@ def evaluate_crossing_state(
             next_block=next_block,
             upcoming_blocks=upcoming_blocks,
             summary=(
-                f"Clear Open · Next closure at {next_block.start.strftime('%H:%M')} "
-                f"({_format_closure_type_and_duration(next_block)}: "
-                f"{_format_train_list(next_block)})"
+                f"Clear Open · {_format_next_closure_note(next_block, now)}"
                 f"{_format_stale_ntes_warning(next_block, now)}"
             ),
         )

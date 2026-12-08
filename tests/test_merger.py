@@ -107,6 +107,7 @@ def test_opened_recently_then_clear_open_and_override() -> None:
     status_recent = evaluate_crossing_state(crossing, runs_recent, now_recent, src, age)
     assert status_recent.state == CrossingState.OPENED_RECENTLY
     assert "Next closure at " in status_recent.summary
+    assert "(in ~" not in status_recent.summary
     assert "14332" in status_recent.summary and "Kalka" in status_recent.summary
 
     # At 13:12:00 (>10 min after 14304 cleared) state transitions to CLEAR_OPEN
