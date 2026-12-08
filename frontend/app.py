@@ -439,9 +439,10 @@ def _render_live_timer_header(
         <style>
           html, body {{ margin: 0; padding: 0; overflow: hidden; background: transparent; }}
         </style>
-        <div id="header-root" style="font-family: system-ui, -apple-system, sans-serif; color: #fafafa;">
-          <div style="font-size:12px; color:#9da7b3; margin-bottom:6px;">
-            Live Clock: <span id="live-ist-clock">{eval_str}</span>
+        <div id="header-root" style="font-family: system-ui, -apple-system, sans-serif; color: #fafafa; padding-top:2px;">
+          <div style="font-size:12px; margin-bottom:8px; display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+            <span style="color:#9da7b3; font-weight:600;">🕒 Live Clock</span>
+            <span id="live-ist-clock" style="background:linear-gradient(135deg, #0f172a, #1e293b); color:#38bdf8; border:1px solid #0284c7; box-shadow:0 2px 10px rgba(2, 132, 199, 0.38); padding:3px 11px; border-radius:999px; font-weight:700; font-size:12px; letter-spacing:0.2px; font-variant-numeric:tabular-nums;">{eval_str}</span>
           </div>
           <div style="display:grid; grid-template-columns: repeat(2, 1fr); gap:10px;">
             <div style="background:#1b1f24; padding:10px 12px; border-radius:8px; border:1px solid #2d333b;">
@@ -529,7 +530,7 @@ def _render_live_timer_header(
         }})();
         </script>
         """,
-        height=145,
+        height=155,
     )
 
 
