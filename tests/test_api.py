@@ -371,9 +371,10 @@ def test_ui_stale_ntes_warning_rendering() -> None:
         "14682 Test Exp (N)) · ⚠️ NTES 26m old — train position may be delayed further"
     )
     rendered = _format_summary_html(summary)
-    assert "#dc3545" in rendered
-    assert "#d97706" in rendered
-    assert "⚠️ NTES 26m old" in rendered
+    assert "background:#dc3545;" in rendered and ">16:50 (in ~15 min</span>" in rendered
+    assert "background:#2563eb;" in rendered and ">single closure</span>" in rendered
+    assert "background:#ffc107;" in rendered and ">~9 min closure (till 16:59)</span>" in rendered
+    assert "#d97706" in rendered and "⚠️ NTES 26m old" in rendered
 
     win = ClosureWindow(
         train_no="14682",
@@ -408,3 +409,35 @@ def test_ui_stale_ntes_warning_rendering() -> None:
 
     win.ntes_last_updated = None
     assert _format_ntes_updated_cell(win, now) == "—"
+
+    closing_single = (
+        "Closing in ~4 min (at 15:25, single closure, ~9 min closure (till 15:34)) "
+        "· Approaching: 14682 Test Exp (N)"
+    )
+    rendered_cs = _format_summary_html(closing_single)
+    assert "background:#dc3545;" in rendered_cs and ">at 15:25</span>" in rendered_cs
+    assert "background:#2563eb;" in rendered_cs and ">single closure</span>" in rendered_cs
+    assert "background:#ffc107;" in rendered_cs and ">~9 min closure (till 15:34)</span>" in rendered_cs
+
+    closing_merged = (
+        "Closing in ~3 min (at 15:25, merged closure (2 trains), ~15 min closure (till 15:40)) "
+        "· Approaching: 14682 Test Exp (N), 14522 Int (S) "
+        "· ⚠️ NTES 24m old — train position may be delayed further"
+    )
+    rendered_cm = _format_summary_html(closing_merged)
+    assert "background:#dc3545;" in rendered_cm and ">at 15:25</span>" in rendered_cm
+    assert "background:#7c3aed;" in rendered_cm and ">merged closure (2 trains)</span>" in rendered_cm
+    assert "background:#ffc107;" in rendered_cm and ">~15 min closure (till 15:40)</span>" in rendered_cm
+    assert "background:#d97706;" in rendered_cm and "⚠️ NTES 24m old" in rendered_cm
+
+    closed_summary = (
+        "Gate likely CLOSED (single closure) · Opens in ~10 min "
+        "(till 15:37, ~10 min total) · Trains: 14682 Test Exp (N) "
+        "· Next closure at 16:05 (in ~35 min · single closure, ~9 min closure (till 16:14): 14522 Int (S))"
+    )
+    rendered_closed = _format_summary_html(closed_summary)
+    assert 'id="opens-in-live"' in rendered_closed
+    assert "background:#ffc107;" in rendered_closed and ">Opens in ~10 min</span>" in rendered_closed
+    assert "background:#0d9488;" in rendered_closed and ">16:05 (in ~35 min</span>" in rendered_closed
+    assert "background:#2563eb;" in rendered_closed and ">single closure</span>" in rendered_closed
+    assert ">~9 min closure (till 16:14)</span>" in rendered_closed

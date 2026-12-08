@@ -153,6 +153,14 @@ def evaluate_crossing_state(
             if active_block.is_merged_cluster
             else " (single closure)"
         )
+        next_note = ""
+        if next_block is not None:
+            mins_to_next = _ceil_min(int((next_block.start - now).total_seconds()))
+            next_note = (
+                f" · Next closure at {next_block.start.strftime('%H:%M')} "
+                f"(in ~{mins_to_next} min · {_format_closure_type_and_duration(next_block)}: "
+                f"{_format_train_list(next_block)})"
+            )
         return CrossingStatusResponse(
             crossing=crossing,
             state=CrossingState.CLOSED,
@@ -168,6 +176,7 @@ def evaluate_crossing_state(
                 f"Gate likely CLOSED{cluster_note} · Opens in ~{mins} min "
                 f"(till {active_block.end.strftime('%H:%M')}, ~{dur_min} min total) · "
                 f"Trains: {_format_train_list(active_block)}"
+                f"{next_note}"
                 f"{_format_stale_ntes_warning(active_block, now)}"
             ),
         )

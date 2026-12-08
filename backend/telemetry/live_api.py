@@ -33,6 +33,8 @@ from backend.config import (
     LIVE_SOUTH_HALT_LEAD_MIN,
     LIVE_STABILITY_DIFF_MIN,
     LIVE_STALE_NTES_AGE_MIN,
+    LIVE_STALE_NTES_EARLY_DELAY_MIN,
+    LIVE_STALE_NTES_EARLY_LEAD_MIN,
     LIVE_STALE_NTES_EXTRA_CHECKS,
     LIVE_STALE_NTES_POST_ETA_MIN,
     LIVE_STALE_NTES_RETRY_COOLDOWN_SEC,
@@ -648,6 +650,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         stale_ntes_retry_cooldown_sec: int = LIVE_STALE_NTES_RETRY_COOLDOWN_SEC,
         stale_ntes_extra_checks: int = LIVE_STALE_NTES_EXTRA_CHECKS,
         stale_ntes_post_eta_min: int = LIVE_STALE_NTES_POST_ETA_MIN,
+        stale_ntes_early_delay_min: int = LIVE_STALE_NTES_EARLY_DELAY_MIN,
+        stale_ntes_early_lead_min: int = LIVE_STALE_NTES_EARLY_LEAD_MIN,
         timeout_sec: int = 12,
         persist_path: Path | None = None,
         upstash_url: str | None = None,
@@ -674,6 +678,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.stale_ntes_retry_cooldown_sec = max(60, int(stale_ntes_retry_cooldown_sec))
         self.stale_ntes_extra_checks = max(0, int(stale_ntes_extra_checks))
         self.stale_ntes_post_eta_min = max(15, int(stale_ntes_post_eta_min))
+        self.stale_ntes_early_delay_min = max(0, int(stale_ntes_early_delay_min))
+        self.stale_ntes_early_lead_min = max(20, int(stale_ntes_early_lead_min))
         self.timeout_sec = timeout_sec
         self.persist_path = persist_path
         self._persist_mtime: float = 0.0
@@ -853,7 +859,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             and now >= sched_recheck_at
             and (tracker.last_checked_at is None or tracker.last_checked_at < sched_recheck_at)
         )
-        next_trigger = tracker.latest_eta - timedelta(minutes=lead_min)
+        effective_lead_min = (
+            max(lead_min, self.stale_ntes_early_lead_min)
+            if (stale_ntes and tracker.latest_delay_min > self.stale_ntes_early_delay_min)
+            else lead_min
+        )
+        next_trigger = tracker.latest_eta - timedelta(minutes=effective_lead_min)
         if now < next_trigger and not approaching_sched:
             return False
 
@@ -1214,13 +1225,20 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     closest_run, closest_tracker, scoped_id = picked
                     closest_train_no = closest_run.train_no
                     to_fetch.append((closest_run, closest_tracker, scoped_id))
-            else:
+
+            if not force_refresh or effective_startup_scan:
+                already_queued = {sid for _, _, sid in to_fetch}
                 for run, tracker, scoped_id in run_entries:
+                    if scoped_id in already_queued:
+                        continue
                     should_call = (
                         self._should_query_startup(tracker, now) if effective_startup_scan else False
-                    ) or self._should_query_now(tracker, self._lead_minutes(run), now)
+                    ) or (
+                        False if force_refresh else self._should_query_now(tracker, self._lead_minutes(run), now)
+                    )
                     if should_call:
                         to_fetch.append((run, tracker, scoped_id))
+                        already_queued.add(scoped_id)
 
         attempted = len(to_fetch)
         fetched_results: list[tuple[TrainRun, _TrainTrackerState, str, dict, str | None]] = []
@@ -1307,7 +1325,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         runs = self._apply_tracker_overrides(runs, excluded_scoped_ids, tracker_by_id)
 
         no_data_note = f"; no live run for {', '.join(no_data_trains)}" if no_data_trains else ""
-        if force_refresh and closest_train_no:
+        if force_refresh and closest_train_no and attempted == 1:
             source = f"irctc.dev Refresh Now -> checked train {closest_train_no} (1 call{no_data_note})"
         elif effective_startup_scan and attempted > 0:
             source = f"irctc.dev startup 2h scan ({succeeded} ok{no_data_note}; {len(live_scoped_ids)} tracked)"

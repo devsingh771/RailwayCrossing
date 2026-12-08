@@ -1302,3 +1302,122 @@ def test_stale_ntes_stops_immediately_once_train_passes_flanking_mud_or_muz() ->
 
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 13, 24, tzinfo=IST))
         assert len(calls) == 1
+
+
+def test_very_late_stale_ntes_starts_retries_at_35m_before_eta_and_catches_recovery() -> None:
+    """When delay > 20m AND NTES > 17m stale, begin retries at updated_ETA - 35m (vs 20m) so
+    unexpected recovery is caught before gate closure, while fresh >20m late trains still wait for T - 20m.
+    """
+    # 1. Stale + very late (18477 scheduled ETA ~14:33:55, +86m -> 15:59:55; NTES updated 14:31)
+    p_stale = LiveApiTelemetryProvider(api_key="test-key")
+    stale_calls: list[datetime] = []
+    stage = {"recovered": False}
+    cur_now = datetime(2026, 12, 3, 15, 22, tzinfo=IST)
+
+    def _stale_late_effect(url: str, **kwargs):
+        if "/live/18477" in url:
+            stale_calls.append(cur_now)
+            if stage["recovered"]:
+                # Fresh recovery update: departed GZB at 15:21 -> Express ETA 15:45 (closes 15:37)
+                return _mock_response(
+                    {
+                        "success": True,
+                        "data": {
+                            "lastUpdated": (cur_now - timedelta(minutes=2)).strftime("%d %b %Y %H:%M"),
+                            "delay": {"currentDelayMin": 71},
+                            "stations": [
+                                {"stationCode": "GZB", "status": "passed", "actualDeparture": "15:21"},
+                            ],
+                        },
+                    }
+                )
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": "03 Dec 2026 14:31",
+                    "delay": {"currentDelayMin": 86},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_stale_late_effect):
+        # 15:22 startup scan catches 18477 -> ETA ~15:59:55 (38m out > 35m early lead)
+        cur_now = datetime(2026, 12, 3, 15, 22, tzinfo=IST)
+        p_stale.get_corridor_trains(now=cur_now, startup_scan=True)
+        assert len(stale_calls) == 1
+
+        # 15:24 (36m out > 35m) -> still waiting
+        cur_now = datetime(2026, 12, 3, 15, 24, tzinfo=IST)
+        p_stale.get_corridor_trains(now=cur_now)
+        assert len(stale_calls) == 1
+
+        # 15:31 (29m before 15:59:55, inside [T-35m, T-20m] and >= 8m since 15:22!) -> catches recovery!
+        stage["recovered"] = True
+        cur_now = datetime(2026, 12, 3, 15, 31, tzinfo=IST)
+        runs, _, _ = p_stale.get_corridor_trains(now=cur_now)
+        assert len(stale_calls) == 2
+        r_18477 = next(r for r in runs if r.train_no == "18477")
+        assert r_18477.eta_crossing_override == datetime(2026, 12, 3, 15, 45, tzinfo=IST)
+
+    # 2. Fresh NTES (<=17m) + >20m late still waits until updated_ETA - 20m (0 extra calls at T - 29m)
+    p_fresh = LiveApiTelemetryProvider(api_key="test-key")
+    fresh_calls: list[datetime] = []
+
+    def _fresh_late_effect(url: str, **kwargs):
+        if "/live/18477" in url:
+            fresh_calls.append(cur_now)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": (cur_now - timedelta(minutes=3)).strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 86},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_fresh_late_effect):
+        cur_now = datetime(2026, 12, 3, 15, 22, tzinfo=IST)
+        p_fresh.get_corridor_trains(now=cur_now, startup_scan=True)
+        assert len(fresh_calls) == 1
+
+        # 15:31 (29m out, 9m after 15:22) -> fresh NTES waits until T - 20m (15:39:55)
+        cur_now = datetime(2026, 12, 3, 15, 31, tzinfo=IST)
+        p_fresh.get_corridor_trains(now=cur_now)
+        assert len(fresh_calls) == 1
+
+        # 15:40 (inside T - 20m) -> rechecks cleanly
+        cur_now = datetime(2026, 12, 3, 15, 40, tzinfo=IST)
+        p_fresh.get_corridor_trains(now=cur_now)
+        assert len(fresh_calls) == 2
+
+
+def test_reopen_hits_single_closest_train_even_within_18m_startup_cooldown() -> None:
+    """When website reopens (force_refresh=True, startup_scan=True):
+    - Within the 18m startup cooldown, skips redundant -2h scans and makes 1 call for closest upcoming train.
+    - Outside the 18m cooldown, runs unseen -2h startup scan + closest train without duplicate calls.
+    """
+    provider = LiveApiTelemetryProvider(api_key="test-key", startup_scan_cooldown_sec=1080)
+    called_urls: list[str] = []
+
+    def _ok_effect(url: str, **kwargs):
+        called_urls.append(url)
+        return _mock_response({"success": True, "data": {"delay": {"currentDelayMin": 0}}})
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_ok_effect):
+        # 1. First open at 12:45 -> sets _last_startup_scan_at and checks unseen -2h + closest
+        t0 = datetime(2026, 12, 4, 12, 45, tzinfo=IST)
+        provider.get_corridor_trains(now=t0, force_refresh=True, startup_scan=True)
+        assert provider._last_startup_scan_at == t0
+        first_count = len(called_urls)
+        assert first_count >= 1
+        assert len(called_urls) == len(set(called_urls))  # no duplicate train calls
+
+        # 2. Reopen 3 min later (inside 18m cooldown) -> strictly 1 call for closest upcoming train
+        called_urls.clear()
+        t1 = datetime(2026, 12, 4, 12, 48, tzinfo=IST)
+        _, src_reopen, _ = provider.get_corridor_trains(now=t1, force_refresh=True, startup_scan=True)
+        assert len(called_urls) == 1
+        assert "(1 call)" in src_reopen
+        assert "Refresh Now -> checked train" in src_reopen

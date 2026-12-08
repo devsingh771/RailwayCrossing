@@ -350,22 +350,52 @@ def _build_corridor_map(
     return fmap
 
 
-def _badge_span(text: str, bg: str, fg: str = "#ffffff") -> str:
+def _badge_span(text: str, bg: str, fg: str = "#ffffff", span_id: str | None = None) -> str:
+    id_attr = f' id="{span_id}"' if span_id else ""
     return (
-        f'<span style="background:{bg}; color:{fg}; padding:2px 8px; '
+        f'<span{id_attr} style="background:{bg}; color:{fg}; padding:2px 8px; '
         f'border-radius:6px; font-weight:700; display:inline-block; margin:2px 0;">{text}</span>'
     )
 
 
 def _format_summary_html(summary: str) -> str:
-    """Escape summary HTML and highlight key status phrases (green, yellow, red, amber warning)."""
+    """Escape summary HTML and highlight key status phrases with color-coded badges."""
     formatted = html.escape(summary)
-    highlights = (
-        (r"(Opened recently \(~\d+ min ago)", "#198754", "#ffffff"),
-        (r"(Clear Open at \d{2}:\d{2})", "#ffc107", "#111111"),
-        (r"(Next closure at .*?)(?=\s*·\s*⚠️|$)", "#dc3545", "#ffffff"),
-        (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
-    )
+    if formatted.startswith("Gate likely CLOSED"):
+        highlights = (
+            (r"\b(\d{2}:\d{2} \(in ~\d+ min)\b", "#0d9488", "#ffffff"),
+            (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
+            (r"(single closure)", "#2563eb", "#ffffff"),
+            (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
+            (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
+        )
+        formatted = re.sub(
+            r"\b(Opens in ~\d+ min)\b",
+            lambda m: _badge_span(m.group(1), "#ffc107", "#111111", span_id="opens-in-live"),
+            formatted,
+        )
+        for pattern, bg, fg in highlights:
+            formatted = re.sub(pattern, lambda m, b=bg, f=fg: _badge_span(m.group(1), b, f), formatted)
+        return formatted
+
+    if formatted.startswith("Closing in "):
+        highlights = (
+            (r"\b(at \d{2}:\d{2})\b", "#dc3545", "#ffffff"),
+            (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
+            (r"(single closure)", "#2563eb", "#ffffff"),
+            (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
+            (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
+        )
+    else:
+        highlights = (
+            (r"(Opened recently \(~\d+ min ago)", "#198754", "#ffffff"),
+            (r"(Clear Open at \d{2}:\d{2})", "#198754", "#ffffff"),
+            (r"\b(\d{2}:\d{2} \(in ~\d+ min)\b", "#dc3545", "#ffffff"),
+            (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
+            (r"(single closure)", "#2563eb", "#ffffff"),
+            (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
+            (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
+        )
     for pattern, bg, fg in highlights:
         formatted = re.sub(pattern, lambda m, b=bg, f=fg: _badge_span(m.group(1), b, f), formatted)
     return formatted
@@ -450,6 +480,14 @@ def _render_live_timer_header(
           if (!isLive || !targetIso) return;
           const targetMs = Date.parse(targetIso);
 
+          function getOpenEl() {{
+            try {{
+              return window.parent.document.getElementById("opens-in-live");
+            }} catch (e) {{
+              return null;
+            }}
+          }}
+
           function tick() {{
             const nowMs = Date.now();
             const istStr = new Intl.DateTimeFormat("en-GB", {{
@@ -461,10 +499,16 @@ def _render_live_timer_header(
 
             const diffSec = Math.floor((targetMs - nowMs) / 1000);
             if (!cdEl) return;
+            const openEl = getOpenEl();
             if (diffSec <= 0) {{
               cdEl.textContent = "0m 00s (Updating...)";
               cdEl.style.fontSize = "16px";
               cdEl.style.color = "#ffc107";
+              if (openEl) {{
+                openEl.textContent = "Opens in 0m 00s (Updating...)";
+                openEl.style.background = "#198754";
+                openEl.style.color = "#ffffff";
+              }}
               if (timerId) clearInterval(timerId);
               syncHeight();
             }} else {{
@@ -472,7 +516,11 @@ def _render_live_timer_header(
               const mins = Math.floor((diffSec % 3600) / 60);
               const secs = diffSec % 60;
               const pad = (n) => String(n).padStart(2, "0");
-              cdEl.textContent = hrs > 0 ? `${{hrs}}h ${{pad(mins)}}m ${{pad(secs)}}s` : `${{mins}}m ${{pad(secs)}}s`;
+              const fmt = hrs > 0 ? `${{hrs}}h ${{pad(mins)}}m ${{pad(secs)}}s` : `${{mins}}m ${{pad(secs)}}s`;
+              cdEl.textContent = fmt;
+              if (openEl) {{
+                openEl.textContent = `Opens in ${{fmt}}`;
+              }}
             }}
           }}
           let timerId = null;
@@ -866,12 +914,15 @@ def main() -> None:
         else:
             st.caption("Simulated Time mode (offline schedule simulator; live API paused).")
 
-    force_refresh = bool(st.session_state.pop("force_refresh_once", False))
-    startup_scan = (
-        (not force_refresh)
+    manual_refresh = bool(st.session_state.pop("force_refresh_once", False))
+    initial_open = (
+        (not manual_refresh)
         and (mode == "live_api")
         and (not st.session_state["startup_scan_done"])
     )
+    force_refresh = manual_refresh or initial_open
+    force_traffic_refresh = manual_refresh
+    startup_scan = initial_open
 
     corridor, status, runs, road_traffic, runtime_mode = _fetch_from_backend_or_local(
         sim_time_iso=sim_time_iso,
@@ -883,11 +934,11 @@ def main() -> None:
         mode=mode,
         use_api=use_api,
         force_refresh=force_refresh,
-        force_traffic_refresh=force_refresh,
+        force_traffic_refresh=force_traffic_refresh,
         startup_scan=startup_scan,
     )
     if (
-        startup_scan
+        initial_open
         and status.state != CrossingState.UNKNOWN
         and "scheduled fallback" not in status.telemetry_source
     ):

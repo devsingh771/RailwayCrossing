@@ -181,6 +181,16 @@ def test_next_closure_summary_shows_single_vs_merged_and_duration() -> None:
     assert "merged closure (2 trains)" in st_soon.summary
     assert f"till {st_soon.next_block.end.strftime('%H:%M')}" in st_soon.summary
 
+    # 4. CLOSED mentions next closure time and remaining time from now when upcoming train exists
+    t_next = _make_train("64555", "MEMU", Direction.SOUTH, "14:55")
+    now_closed = datetime(2026, 12, 3, 14, 18, tzinfo=IST)
+    st_closed = evaluate_crossing_state(crossing, [t_single, t_next], now_closed, "simulator", 0)
+    assert st_closed.state == CrossingState.CLOSED
+    assert st_closed.next_block is not None
+    expected_next_hm = st_closed.next_block.start.strftime("%H:%M")
+    expected_in_min = (int((st_closed.next_block.start - now_closed).total_seconds()) + 59) // 60
+    assert f"Next closure at {expected_next_hm} (in ~{expected_in_min} min" in st_closed.summary
+
 
 def test_stale_ntes_downgrades_confidence_and_flags_summary() -> None:
     from backend.engine.eta import compute_closure_window
