@@ -636,9 +636,10 @@ def test_cancelled_and_not_running_trains_removed_from_breakdown() -> None:
 
 
 def test_startup_scan_cooldown_and_rate_limit_backoff(tmp_path) -> None:
-    # 1. Successful startup_scan persists cooldown across restarts (18 min default)
+    # 1. Successful startup_scan persists cooldown across restarts (60 min default = 3600s)
     cache_file = tmp_path / "startup_cooldown.json"
     p1 = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
+    assert p1.startup_scan_cooldown_sec == 3600
     now = datetime(2026, 12, 4, 12, 45, tzinfo=IST)
     calls1: list[str] = []
 
@@ -652,13 +653,13 @@ def test_startup_scan_cooldown_and_rate_limit_backoff(tmp_path) -> None:
         assert count_first >= 1
 
         # Simulate Chrome reload / reopen 2 min later (fresh provider instance loading disk cache)
-        # -> persisted 18m cooldown blocks another -2h startup scan!
+        # -> persisted 60m cooldown blocks another -2h startup scan!
         p1_reopened = LiveApiTelemetryProvider(api_key="test-key", persist_path=cache_file)
         assert p1_reopened._last_startup_scan_at == now
         p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 12, 47, tzinfo=IST), startup_scan=True)
         assert len(calls1) == count_first
 
-        # Normal T-11m final check (14304) and Refresh Now still work during the 18m startup cooldown,
+        # Normal T-11m final check (14304) and Refresh Now still work during the 60m startup cooldown,
         # while _last_startup_scan_at stays at 12:45 (startup_scan remains blocked)
         p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 12, 55, tzinfo=IST), startup_scan=True)
         assert p1_reopened._last_startup_scan_at == now
@@ -667,6 +668,15 @@ def test_startup_scan_cooldown_and_rate_limit_backoff(tmp_path) -> None:
 
         p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 12, 55, 10, tzinfo=IST), force_refresh=True)
         assert len(calls1) == count_first + 2
+
+        # 35 min later (still within 60m cooldown) -> _last_startup_scan_at remains unchanged
+        p1_reopened.get_corridor_trains(now=datetime(2026, 12, 4, 13, 20, tzinfo=IST), startup_scan=True)
+        assert p1_reopened._last_startup_scan_at == now
+
+        # 61 min later (>= 3600s) -> cooldown expires cleanly and updates _last_startup_scan_at
+        t_after = datetime(2026, 12, 4, 13, 46, tzinfo=IST)
+        p1_reopened.get_corridor_trains(now=t_after, startup_scan=True)
+        assert p1_reopened._last_startup_scan_at == t_after
 
     # 2. HTTP 429 triggers error cooldown so failed trains are not immediately retried
     p2 = LiveApiTelemetryProvider(api_key="test-key")
