@@ -22,6 +22,7 @@ from backend.config import (
     IRCTC_API_KEY,
     LIVE_API_DELAY_LAG_MIN,
     LIVE_FINAL_CHECK_MIN,
+    LIVE_FLANKING_CONFIRM_CHECK_MIN,
     LIVE_MAX_CHECKS_PER_TRAIN,
     LIVE_MUD_TO_FATAK_MIN,
     LIVE_MUZ_TO_FATAK_MIN,
@@ -592,6 +593,7 @@ class _TrainTrackerState:
     checks_done: int = 0
     stale_extra_checks: int = 0
     locked_until_final: bool = False
+    final_window_check_done: bool = False
     final_check_done: bool = False
     pre_closure_check_done: bool = False
     passed_anchor: bool = False
@@ -613,6 +615,7 @@ class _TrainTrackerState:
             "checks_done": self.checks_done,
             "stale_extra_checks": self.stale_extra_checks,
             "locked_until_final": self.locked_until_final,
+            "final_window_check_done": self.final_window_check_done,
             "final_check_done": self.final_check_done,
             "pre_closure_check_done": self.pre_closure_check_done,
             "passed_anchor": self.passed_anchor,
@@ -642,6 +645,7 @@ class _TrainTrackerState:
             checks_done=int(raw.get("checks_done", 0)),
             stale_extra_checks=int(raw.get("stale_extra_checks", 0)),
             locked_until_final=bool(raw.get("locked_until_final", False)),
+            final_window_check_done=bool(raw.get("final_window_check_done", False)),
             final_check_done=bool(raw.get("final_check_done", False)),
             pre_closure_check_done=bool(raw.get("pre_closure_check_done", False)),
             passed_anchor=bool(raw.get("passed_anchor", False)),
@@ -662,9 +666,10 @@ class LiveApiTelemetryProvider(TelemetryProvider):
 
     Rules:
     - Non-stopping trains (either direction): check 20 min before ETA; repeat at updated_ETA - 20m
-      until consecutive ETAs differ by < 3 min (when delay <= 3m), then do 1 last check at latest_ETA - 11m and stop.
-    - Halting at MDNR, Northbound (GZB -> MTC): 20 min lead + same stability & T-11m check.
-    - Halting at MDNR, Southbound (MTC -> GZB): 20 min lead + same stability & T-11m check.
+      until consecutive ETAs differ by < 3 min (when delay <= 3m), run pre-closure check at latest_ETA - 11m,
+      then allow 1 flanking confirmation check at latest_ETA - 5m if MUD/MUZ/MDNR has not yet been confirmed.
+    - Halting at MDNR, Northbound (GZB -> MTC): 20 min lead + same stability, T-11m, & T-5m MUD/MUZ check.
+    - Halting at MDNR, Southbound (MTC -> GZB): 20 min lead + same stability, T-11m, & T-5m MUD/MUZ check.
     - Late trains (delay > 3m) are not locked early, use a 5m cooldown while > 18m out,
       re-check near scheduled_ETA - 10m, and reserve a dedicated check at latest_ETA - 18m.
     """
@@ -677,6 +682,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         north_halt_lead_min: int = LIVE_NORTH_HALT_LEAD_MIN,
         south_halt_lead_min: int = LIVE_SOUTH_HALT_LEAD_MIN,
         final_check_min: int = LIVE_FINAL_CHECK_MIN,
+        flanking_confirm_check_min: int = LIVE_FLANKING_CONFIRM_CHECK_MIN,
         stability_diff_min: int = LIVE_STABILITY_DIFF_MIN,
         max_checks_per_train: int = LIVE_MAX_CHECKS_PER_TRAIN,
         startup_lookback_min: int = LIVE_STARTUP_LOOKBACK_MIN,
@@ -707,6 +713,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.north_halt_lead_min = north_halt_lead_min
         self.south_halt_lead_min = south_halt_lead_min
         self.final_check_min = final_check_min
+        self.flanking_confirm_check_min = max(0, min(self.final_check_min, int(flanking_confirm_check_min)))
         self.stability_diff_min = stability_diff_min
         self.max_checks_per_train = max_checks_per_train
         self.startup_lookback_min = startup_lookback_min
@@ -890,6 +897,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
 
         pre_closure_at = tracker.latest_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
         final_at = tracker.latest_eta - timedelta(minutes=self.final_check_min)
+        flanking_at = tracker.latest_eta - timedelta(minutes=self.flanking_confirm_check_min)
         pre_closure_due = (
             tracker.latest_delay_min > 3
             and not tracker.pre_closure_check_done
@@ -897,7 +905,11 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         )
 
         if tracker.locked_until_final:
-            return pre_closure_due or now >= final_at
+            if pre_closure_due:
+                return True
+            if not tracker.final_window_check_done:
+                return now >= final_at
+            return now >= flanking_at
 
         if pre_closure_due:
             return True
@@ -1122,17 +1134,25 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         diff_min = abs((new_eta - prev_eta).total_seconds()) / 60.0
         stale_ntes = self._is_stale_ntes(tracker, now)
         final_window_dt = new_eta - timedelta(minutes=self.final_check_min)
+        flanking_confirm_dt = new_eta - timedelta(minutes=self.flanking_confirm_check_min)
         in_final_window = now >= final_window_dt
+        in_flanking_confirm_window = now >= flanking_confirm_dt
 
         # Evaluate T - final_check_min (11m) completion strictly against UPDATED live ETA (or passed status).
-        # If NTES is stale (>17m) and train hasn't passed MDNR/MUD/MUZ, unlock & allow up to +4 retries every 8m.
+        # Keep T - 11m pre-closure check, then allow 1 follow-up check around T - 5m until MUD/MUZ/MDNR passes
+        # (unless NTES is stale >17m, which unlocks & allows up to +4 retries every 8m).
         if passed_mdnr or reached_downstream:
             tracker.locked_until_final = True
+            tracker.final_window_check_done = True
             tracker.final_check_done = True
         elif in_final_window:
             if not stale_ntes:
                 tracker.locked_until_final = True
-                tracker.final_check_done = True
+                tracker.final_window_check_done = True
+                if tracker.passed_anchor or in_flanking_confirm_window:
+                    tracker.final_check_done = True
+                else:
+                    tracker.final_check_done = False
             else:
                 was_already_in_final = prev_checked_at is not None and prev_checked_at >= prev_eta - timedelta(
                     minutes=self.final_check_min
@@ -1149,19 +1169,24 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         elif yet_delay is not None:
             # Never lock a train that has not departed its origin yet; re-evaluate as delay grows
             tracker.locked_until_final = False
+            tracker.final_window_check_done = False
         elif stale_ntes:
             # Stale NTES (>17m) before T - 11m: never lock early on stale zero/low delay
             tracker.locked_until_final = False
+            tracker.final_window_check_done = False
             if tracker.checks_done >= self.max_checks_per_train + self.stale_ntes_extra_checks:
                 tracker.locked_until_final = True
                 tracker.final_check_done = True
         elif tracker.checks_done >= self.max_checks_per_train:
             tracker.locked_until_final = True
+            tracker.final_window_check_done = False
         elif delay_min > 3:
             # Late trains can recover schedule slack; keep checking until T - final_check_min
             tracker.locked_until_final = False
+            tracker.final_window_check_done = False
         elif diff_min < self.stability_diff_min:
             tracker.locked_until_final = True
+            tracker.final_window_check_done = False
 
         return "ok"
 

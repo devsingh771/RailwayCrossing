@@ -48,8 +48,9 @@ def test_zero_calls_outside_direction_lead_windows() -> None:
 
 
 def test_southbound_20m_lead_with_final_11m_check_and_stop() -> None:
-    """Rule 3: Southbound halting 14662 (ETA ~09:17:30) triggers at T-20m (08:58),
-    waits when on-time (delay <= 3m & <3m diff), runs one final check at T-11m (09:07), then stops calling."""
+    """Rule 3 + Option 2: Southbound halting 14662 (ETA ~09:17:30) triggers at T-20m (08:58),
+    runs pre-closure check at T-11m (09:07), waits silently until T-5m (09:12:30) for 1 MUZ/MUD
+    confirmation check (at 09:15), then stops calling."""
     provider = LiveApiTelemetryProvider(api_key="test-key-123", api_delay_lag_min=0)
     called_trains: list[str] = []
 
@@ -75,11 +76,17 @@ def test_southbound_20m_lead_with_final_11m_check_and_stop() -> None:
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 7, tzinfo=IST))
         assert called_trains.count("14662") == 2
 
-        # 09:12, 09:15 & 09:20 -> stopped hitting API for 14662 forever after
+        # 09:12 (T - 5.5m, before T-5m flanking window 09:12:30) -> still 2 calls
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 12, tzinfo=IST))
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 15, tzinfo=IST))
-        runs, src, age = provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 20, tzinfo=IST))
         assert called_trains.count("14662") == 2
+
+        # 09:15 (within T-5m flanking confirmation window) -> Call #3 fires and locks
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 15, tzinfo=IST))
+        assert called_trains.count("14662") == 3
+
+        # 09:20 -> stopped hitting API for 14662 forever after
+        runs, src, age = provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 20, tzinfo=IST))
+        assert called_trains.count("14662") == 3
 
         # At 09:20 (shortly after 14662 closes ~09:18:40) fatak should be OPENED_RECENTLY
         status = evaluate_crossing_state(get_primary_crossing(), runs, datetime(2026, 12, 3, 9, 20, tzinfo=IST), src, age)
@@ -87,9 +94,9 @@ def test_southbound_20m_lead_with_final_11m_check_and_stop() -> None:
 
 
 def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
-    """Rule 1: Non-stopping Shatabdi 12017 (scheduled pass ~07:47) delayed +25m -> 08:12:
-    Check 1 at 07:28 (+25m) -> 0 calls before scheduled_ETA - 10m (07:35) -> rechecks at 07:40 (sched-10m) ->
-    rechecks at 07:53 (updated_ETA - 20m, +26m) -> final check at 08:02 (T-11m) -> stops calling."""
+    """Rule 1 + Option 2: Non-stopping Shatabdi 12017 (scheduled pass ~07:47) delayed +25m -> 08:12:
+    Check 1 at 07:28 (+25m) -> rechecks at 07:40 (sched-10m) -> rechecks at 07:53 (updated_ETA - 20m, +26m)
+    -> T-11m pre-closure check at 08:03 -> 1 T-5m flanking confirmation check at 08:13 -> stops."""
     provider = LiveApiTelemetryProvider(api_key="test-key-123", api_delay_lag_min=0)
     delay_by_call = [25, 25, 26, 26]
     calls_12017: list[datetime] = []
@@ -127,17 +134,17 @@ def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 3, tzinfo=IST))
         assert len(calls_12017) == 4
 
-        # 08:13 -> 0 new calls, and +26m delay still keeps gate CLOSED right now!
+        # 08:13 -> within T-5m flanking window -> Call #5 confirmation fires and locks, keeping gate CLOSED right now!
         t_closed = datetime(2026, 12, 3, 8, 13, tzinfo=IST)
         runs, src, age = provider.get_corridor_trains(now=t_closed)
-        assert len(calls_12017) == 4
+        assert len(calls_12017) == 5
         st_closed = evaluate_crossing_state(get_primary_crossing(), runs, t_closed, src, age)
         assert st_closed.state == CrossingState.CLOSED
 
-        # 08:16 -> gate cleared (~08:14) -> OPENED_RECENTLY
+        # 08:16 -> final_check_done=True -> 0 new calls, gate cleared (~08:14) -> OPENED_RECENTLY
         t_recent = datetime(2026, 12, 3, 8, 16, tzinfo=IST)
         runs_r, src_r, age_r = provider.get_corridor_trains(now=t_recent)
-        assert len(calls_12017) == 4
+        assert len(calls_12017) == 5
         st_recent = evaluate_crossing_state(get_primary_crossing(), runs_r, t_recent, src_r, age_r)
         assert st_recent.state == CrossingState.OPENED_RECENTLY
 
@@ -1245,7 +1252,7 @@ def test_stale_ntes_unlocks_and_retries_every_8m_up_to_cap() -> None:
         provider.get_corridor_trains(now=cur_now)
         assert len(calls_14332) == 6
 
-    # 2. Fresh NTES (<=17m old): stops normally at T - 11m with 0 extra calls
+    # 2. Fresh NTES (<=17m old): runs T - 11m check, 1 flanking check at T - 5m, then stops
     fresh_provider = LiveApiTelemetryProvider(api_key="test-key")
     fresh_calls: list[datetime] = []
 
@@ -1269,14 +1276,20 @@ def test_stale_ntes_unlocks_and_retries_every_8m_up_to_cap() -> None:
         assert tr_fresh.locked_until_final is True
         assert len(fresh_calls) == 1
 
-        cur_now = datetime(2026, 12, 3, 13, 21, tzinfo=IST)  # T - 10.5m -> final check stops
+        cur_now = datetime(2026, 12, 3, 13, 21, tzinfo=IST)  # T - 10.5m -> pre-closure check waits for T-5m
         fresh_provider.get_corridor_trains(now=cur_now)
         assert len(fresh_calls) == 2
+        assert tr_fresh.final_window_check_done is True
+        assert tr_fresh.final_check_done is False
+
+        cur_now = datetime(2026, 12, 3, 13, 29, tzinfo=IST)  # T - 2.5m (past T-5m) -> 1 follow-up then stops
+        fresh_provider.get_corridor_trains(now=cur_now)
+        assert len(fresh_calls) == 3
         assert tr_fresh.final_check_done is True
 
-        cur_now = datetime(2026, 12, 3, 13, 29, tzinfo=IST)
+        cur_now = datetime(2026, 12, 3, 13, 33, tzinfo=IST)
         fresh_provider.get_corridor_trains(now=cur_now)
-        assert len(fresh_calls) == 2
+        assert len(fresh_calls) == 3
 
 
 def test_stale_ntes_stops_immediately_once_train_passes_flanking_mud_or_muz() -> None:
@@ -1614,3 +1627,99 @@ def test_proportional_early_lead_and_far_heartbeat_for_big_delays() -> None:
         cur_now = datetime(2026, 12, 3, 15, 54, tzinfo=IST)
         p_cap.get_corridor_trains(now=cur_now)
         assert len(cap_calls) == 2
+
+
+def test_option2_flanking_confirmation_at_t_minus_5m_after_t_minus_11m() -> None:
+    """Option 2:
+    1. Keep T - 11m check; if fresh NTES has not yet confirmed MUD/MUZ pass-by, hold polling
+       until T - 5m (no calls in between), then make 1 confirmation call that anchors ETA to MUD/MUZ.
+    2. If MUD/MUZ is already passed at T - 11m, stop immediately with 0 extra calls.
+    """
+    provider = LiveApiTelemetryProvider(api_key="test-key")
+    cur_now = datetime(2026, 12, 3, 13, 12, tzinfo=IST)
+    calls_14332: list[datetime] = []
+    muz_passed = False
+
+    def _side_effect(url: str, **kwargs):
+        if "/live/14332" in url:
+            calls_14332.append(cur_now)
+        stations = [{"stationCode": "MTC", "status": "passed", "actualDeparture": "13:05"}]
+        if muz_passed:
+            # 14332 halted/departed MUZ 2m late at 13:25 -> new Fatak ETA 13:33 (+8m)
+            stations.append({"stationCode": "MUZ", "status": "passed", "actualDeparture": "13:25"})
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": (cur_now - timedelta(minutes=3)).strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 0},
+                    "stations": stations,
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # 13:12 (T - 19.5m before 13:31:30) -> Call #1
+        provider.get_corridor_trains(now=cur_now)
+        tr = next(v for (k, v) in provider._trackers.items() if k[1].endswith(":14332"))
+        assert len(calls_14332) == 1
+
+        # 13:21 (T - 10.5m) -> T - 11m check fires (Call #2); MUZ not passed yet -> final_check_done stays False
+        cur_now = datetime(2026, 12, 3, 13, 21, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 2
+        assert tr.final_window_check_done is True
+        assert tr.final_check_done is False
+        assert tr.passed_anchor is False
+
+        # 13:24 (T - 7.5m, before T - 5m = 13:26:30) -> silently waits, 0 calls
+        cur_now = datetime(2026, 12, 3, 13, 24, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 2
+
+        # 13:27 (T - 4.5m >= T - 5m) -> MUZ pass-by confirmed (13:25 -> Fatak 13:33), Call #3 locks!
+        muz_passed = True
+        cur_now = datetime(2026, 12, 3, 13, 27, tzinfo=IST)
+        runs, _, _ = provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 3
+        assert tr.passed_anchor is True
+        assert tr.final_check_done is True
+        r_14332 = next(r for r in runs if r.train_no == "14332")
+        assert r_14332.eta_crossing_override == datetime(2026, 12, 3, 13, 33, tzinfo=IST)
+
+        # 13:30 -> stays locked (0 further calls)
+        cur_now = datetime(2026, 12, 3, 13, 30, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 3
+
+    # Part 2: When MUZ is already passed at the T - 11m check, stop immediately with 0 extra calls
+    p2 = LiveApiTelemetryProvider(api_key="test-key")
+    early_calls: list[datetime] = []
+
+    def _early_muz_effect(url: str, **kwargs):
+        if "/live/14332" in url:
+            early_calls.append(cur_now)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": (cur_now - timedelta(minutes=2)).strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 0},
+                    "stations": [
+                        {"stationCode": "MUZ", "status": "passed", "actualDeparture": "13:21"},
+                    ],
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_early_muz_effect):
+        cur_now = datetime(2026, 12, 3, 13, 22, tzinfo=IST)
+        p2.get_corridor_trains(now=cur_now)
+        tr2 = next(v for (k, v) in p2._trackers.items() if k[1].endswith(":14332"))
+        assert len(early_calls) == 1
+        assert tr2.passed_anchor is True
+        assert tr2.final_check_done is True
+
+        cur_now = datetime(2026, 12, 3, 13, 27, tzinfo=IST)
+        p2.get_corridor_trains(now=cur_now)
+        assert len(early_calls) == 1
