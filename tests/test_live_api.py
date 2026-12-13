@@ -1431,3 +1431,186 @@ def test_reopen_hits_single_closest_train_even_within_18m_startup_cooldown() -> 
         assert len(called_urls) == 1
         assert "(1 call)" in src_reopen
         assert "Refresh Now -> checked train" in src_reopen
+
+
+def test_earliest_possible_eta_from_corridor_and_adjacent_stations() -> None:
+    """Compute earliest_possible_eta (min_eta) from GZB/MUD (North) and MTC/MUZ (South):
+    - Uses passed-by time for non-stopping trains and departure time for stopping trains.
+    - Poll trigger uses min(updated_ETA - 35m, earliest_possible_eta - 20m) so corridor departures
+      catch recovery earlier even when global delay/NTES lags far behind.
+    """
+    from backend.telemetry.live_api import _compute_earliest_possible_eta
+
+    now = datetime(2026, 12, 3, 14, 40, tzinfo=IST)
+
+    # 1. Non-stop Northbound passing MUD ('passed by' status without departure field) -> +7m = 14:42
+    payload_mud_pass = {
+        "success": True,
+        "data": {
+            "stops": [
+                {"stationCode": "GZB", "status": "departed", "actualDeparture": "14:15"},
+                {"stationCode": "MUD", "status": "passed by", "passedAt": "14:35"},
+            ]
+        },
+    }
+    assert _compute_earliest_possible_eta(payload_mud_pass, Direction.NORTH, now) == datetime(
+        2026, 12, 3, 14, 42, tzinfo=IST
+    )
+
+    # 2. Stopping Southbound departing MUZ ('departed' + actualDeparture) -> +7m = 14:45
+    payload_muz_dep = {
+        "success": True,
+        "data": {
+            "stops": [
+                {"stationCode": "MTC", "status": "departed", "actualDeparture": "14:22"},
+                {"stationCode": "MUZ", "status": "departed", "actualDeparture": "14:38"},
+            ]
+        },
+    }
+    assert _compute_earliest_possible_eta(payload_muz_dep, Direction.SOUTH, now) == datetime(
+        2026, 12, 3, 14, 45, tzinfo=IST
+    )
+
+    # 3. Poll trigger uses min(updated_ETA - 35m, earliest_possible_eta - 20m):
+    # Train 14332 (Southbound stopping; scheduled ETA 13:31:30).
+    # At 14:30 startup scan, global delay says +90m (updated_ETA = 15:01:30 -> -35m = 14:26:30? wait pick 15:30).
+    # Say global delay=+120m -> updated_ETA = 15:31:30 (-35m = 14:56:30), stale NTES (14:05),
+    # BUT MTC actualDeparture = 14:25 -> earliest_eta = 14:25 + 15m = 14:40 (-20m = 14:20).
+    # At 14:40 (only 8m after 14:32 check, and well before updated_ETA - 35m = 14:56:30!), poll triggers!
+    provider = LiveApiTelemetryProvider(api_key="test-key")
+    calls_14332: list[datetime] = []
+    cur_now = datetime(2026, 12, 3, 14, 32, tzinfo=IST)
+    recovered = {"flag": False}
+
+    def _corridor_effect(url: str, **kwargs):
+        if "/live/14332" in url:
+            calls_14332.append(cur_now)
+            if recovered["flag"]:
+                return _mock_response(
+                    {
+                        "success": True,
+                        "data": {
+                            "lastUpdated": (cur_now - timedelta(minutes=1)).strftime("%d %b %Y %H:%M"),
+                            "delay": {"currentDelayMin": 72},
+                            "stops": [
+                                {"stationCode": "MTC", "status": "departed", "actualDeparture": "14:25"},
+                                {"stationCode": "MUZ", "status": "departed", "actualDeparture": "14:39"},
+                            ],
+                        },
+                    }
+                )
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": "03 Dec 2026 14:05",
+                    "delay": {"currentDelayMin": 120},
+                    "stops": [
+                        {"stationCode": "MTC", "status": "departed", "actualDeparture": "14:25"},
+                    ],
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_corridor_effect):
+        cur_now = datetime(2026, 12, 3, 14, 32, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now, startup_scan=True)
+        tr = next(v for (k, v) in provider._trackers.items() if k[1].endswith(":14332"))
+        assert tr.earliest_eta == datetime(2026, 12, 3, 14, 40, tzinfo=IST)
+        assert len(calls_14332) == 1
+
+        # 14:41 is 15.5m BEFORE updated_ETA - 35m (14:56:30), yet triggers via earliest_eta - 20m (14:20)!
+        recovered["flag"] = True
+        cur_now = datetime(2026, 12, 3, 14, 41, tzinfo=IST)
+        runs, _, _ = provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 2
+        r_14332 = next(r for r in runs if r.train_no == "14332")
+        assert r_14332.eta_crossing_override == datetime(2026, 12, 3, 14, 47, tzinfo=IST)
+
+
+def test_proportional_early_lead_and_far_heartbeat_for_big_delays() -> None:
+    """When delay is large AND NTES is stale (>17m):
+    - early_lead scales as max(35, min(60, delay // 2)): e.g., +90m -> T - 45m, +140m -> capped T - 60m.
+    - Outside 35m (between T - 60m and T - 35m), uses 15m (900s) slow heartbeat cooldown.
+    - Inside 35m, returns to 8m (480s) stale-retry cooldown.
+    """
+    # 1. +90m delayed train (18477 scheduled ETA ~14:33:55 -> updated_ETA = 16:03:55; early_lead = 45m -> 15:18:55)
+    provider = LiveApiTelemetryProvider(api_key="test-key")
+    calls_18477: list[datetime] = []
+    cur_now = datetime(2026, 12, 3, 15, 5, tzinfo=IST)
+
+    def _big_delay_effect(url: str, **kwargs):
+        if "/live/18477" in url:
+            calls_18477.append(cur_now)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": "03 Dec 2026 14:25",
+                    "delay": {"currentDelayMin": 90},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_big_delay_effect):
+        # 15:05 startup scan sets updated_ETA = 16:03:55 (59m out > 45m proportional lead)
+        cur_now = datetime(2026, 12, 3, 15, 5, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now, startup_scan=True)
+        assert len(calls_18477) == 1
+
+        # 15:15 (49m out > 45m lead) -> still waiting
+        cur_now = datetime(2026, 12, 3, 15, 15, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 1
+
+        # 15:20 (44m out <= 45m lead, and 15m >= 900s since 15:05) -> heartbeat check #1!
+        cur_now = datetime(2026, 12, 3, 15, 20, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 2
+
+        # 15:28 (36m out > 35m, 8m later < 15m heartbeat) -> skipped!
+        cur_now = datetime(2026, 12, 3, 15, 28, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 2
+
+        # 15:35 (29m out < 35m, 15m since 15:20) -> fires inside 35m window
+        cur_now = datetime(2026, 12, 3, 15, 35, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 3
+
+        # 15:43 (21m out < 35m, 8m since 15:35 -> 8m cooldown applies inside 35m!)
+        cur_now = datetime(2026, 12, 3, 15, 43, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 4
+
+    # 2. +140m delayed train caps proportional early lead at 60m (updated_ETA = 16:53:55 -> T - 60m = 15:53:55)
+    p_cap = LiveApiTelemetryProvider(api_key="test-key")
+    cap_calls: list[datetime] = []
+
+    def _cap_effect(url: str, **kwargs):
+        if "/live/18477" in url:
+            cap_calls.append(cur_now)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": "03 Dec 2026 14:25",
+                    "delay": {"currentDelayMin": 140},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_cap_effect):
+        cur_now = datetime(2026, 12, 3, 15, 30, tzinfo=IST)
+        p_cap.get_corridor_trains(now=cur_now, startup_scan=True)
+        assert len(cap_calls) == 1
+
+        # 15:48 (66m out > 60m cap) -> still waiting despite 18m elapsed
+        cur_now = datetime(2026, 12, 3, 15, 48, tzinfo=IST)
+        p_cap.get_corridor_trains(now=cur_now)
+        assert len(cap_calls) == 1
+
+        # 15:54 (59m55s out <= 60m cap) -> fires!
+        cur_now = datetime(2026, 12, 3, 15, 54, tzinfo=IST)
+        p_cap.get_corridor_trains(now=cur_now)
+        assert len(cap_calls) == 2

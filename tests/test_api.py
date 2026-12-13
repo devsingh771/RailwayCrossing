@@ -359,6 +359,7 @@ def test_ui_stale_ntes_warning_rendering() -> None:
     from backend.config import IST
     from backend.models import ClosureWindow, ConfidenceLevel, Direction
     from frontend.app import (
+        _format_eta_range_cell,
         _format_freshness_summary,
         _format_ntes_updated_cell,
         _format_summary_html,
@@ -368,14 +369,19 @@ def test_ui_stale_ntes_warning_rendering() -> None:
     now = datetime(2026, 12, 7, 16, 35, tzinfo=IST)
     summary = (
         "Clear Open · Next closure at 16:50 (single closure, ~9 min closure (till 16:59): "
-        "14682 Test Exp (N)) · ⚠️ NTES 26m old — train position may be delayed further"
+        "14682 Test Exp (N)) · could close from ~16:38 if late train recovers slack "
+        "· ⚠️ NTES 26m old — train position may be delayed further"
     )
     rendered = _format_summary_html(summary)
     assert "background:#dc3545;" in rendered and ">16:50</span>" in rendered
     assert "in ~" not in rendered
     assert "background:#2563eb;" in rendered and ">single closure</span>" in rendered
     assert "background:#ffc107;" in rendered and ">~9 min closure (till 16:59)</span>" in rendered
+    assert "background:#ea580c;" in rendered and "could close from ~16:38 if late train recovers slack" in rendered
     assert "#d97706" in rendered and "⚠️ NTES 26m old" in rendered
+
+    assert _format_eta_range_cell(datetime(2026, 12, 7, 16, 50, tzinfo=IST), 15) == "~16:35–16:50:00"
+    assert _format_eta_range_cell(datetime(2026, 12, 7, 16, 50, tzinfo=IST), None) == "16:50:00"
 
     win = ClosureWindow(
         train_no="14682",

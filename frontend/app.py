@@ -44,7 +44,7 @@ from backend.config import (
     NTES_STALE_MEDIUM_AGE_MIN,
 )
 from backend.data_loader import get_primary_crossing, load_corridor, load_train_chart
-from backend.engine.eta import compute_closure_window
+from backend.engine.eta import compute_closure_window, compute_recovery_allowance_min
 from backend.engine.state_machine import evaluate_crossing_state
 from backend.models import (
     Corridor,
@@ -367,6 +367,7 @@ def _format_summary_html(summary: str) -> str:
             (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
             (r"(single closure)", "#2563eb", "#ffffff"),
             (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
+            (r"(could close [^·]+)", "#ea580c", "#ffffff"),
             (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
         )
         formatted = re.sub(
@@ -394,6 +395,7 @@ def _format_summary_html(summary: str) -> str:
             (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
             (r"(single closure)", "#2563eb", "#ffffff"),
             (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
+            (r"(could close [^·]+)", "#ea580c", "#ffffff"),
             (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
         )
     for pattern, bg, fg in highlights:
@@ -745,6 +747,16 @@ def _format_ntes_updated_cell(obj: object, ref_dt: datetime) -> str:
     return label
 
 
+def _format_eta_range_cell(dt: datetime | None, recovery_min: int | None) -> str:
+    """Show earliest-possible recovery range (~early–nominal) when train is stale+delayed."""
+    if dt is None:
+        return "—"
+    if recovery_min is not None and recovery_min > 0:
+        early_dt = dt - timedelta(minutes=recovery_min)
+        return f"~{early_dt.strftime('%H:%M')}–{dt.strftime('%H:%M:%S')}"
+    return dt.strftime("%H:%M:%S")
+
+
 def _format_freshness_summary(obj: object, ref_dt: datetime) -> str:
     """Build concise freshness string from api_updated_at, ntes_last_updated, and last_checked_at."""
     parts: list[str] = []
@@ -963,6 +975,11 @@ def main() -> None:
         for blk in all_blocks:
             for tr in blk.trains:
                 stale_min = _stale_ntes_age_min(tr, status.evaluated_at)
+                recovery_min = compute_recovery_allowance_min(
+                    tr.delay_min,
+                    getattr(tr, "ntes_last_updated", None),
+                    status.evaluated_at,
+                )
                 conf_label = (
                     f"{tr.confidence.value} (⚠️ NTES {stale_min}m old)"
                     if stale_min is not None
@@ -977,8 +994,8 @@ def main() -> None:
                         "Confidence": conf_label,
                         "Halts MDNR": "Yes" if tr.halts_at_mdnr else "No (Non-Stop)",
                         "Delay (m)": tr.delay_min,
-                        "ETA Fatak": tr.eta_crossing.strftime("%H:%M:%S"),
-                        "Gate Closes": tr.close_start.strftime("%H:%M:%S"),
+                        "ETA Fatak": _format_eta_range_cell(tr.eta_crossing, recovery_min),
+                        "Gate Closes": _format_eta_range_cell(tr.close_start, recovery_min),
                         "Gate Opens": tr.close_end.strftime("%H:%M:%S"),
                         "Dir": tr.direction.value,
                         "Source": "Live (irctc.dev)" if getattr(tr, "has_live_anchor", False) else "Scheduled",
@@ -1007,7 +1024,14 @@ def main() -> None:
                 "Name": r.name,
                 "Direction": r.direction.value,
                 "Status": r.corridor_status,
-                "ETA Fatak": eta_dt.strftime("%H:%M:%S") if eta_dt else "—",
+                "ETA Fatak": _format_eta_range_cell(
+                    eta_dt,
+                    compute_recovery_allowance_min(
+                        r.delay_min,
+                        getattr(r, "ntes_last_updated", None),
+                        status.evaluated_at,
+                    ),
+                ),
                 "Km from GZB": r.current_km_from_gzb if r.current_km_from_gzb is not None else "—",
                 "Delay (m)": r.delay_min,
                 "Live Location": getattr(r, "current_location_label", None) or "—",

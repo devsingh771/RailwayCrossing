@@ -244,3 +244,28 @@ def test_stale_ntes_downgrades_confidence_and_flags_summary() -> None:
     st_low = evaluate_crossing_state(crossing, [t_fresh, t_low], now, "irctc.dev", 0)
     assert st_low.confidence == ConfidenceLevel.LOW
     assert "⚠️ NTES 45m old — train position may be delayed further" in st_low.summary
+
+    # 4. Early-arrival recovery allowance when delay > 20m AND NTES > 20m stale
+    from backend.engine.eta import compute_recovery_allowance_min
+
+    assert compute_recovery_allowance_min(15, now - timedelta(minutes=30), now) is None  # delay <= 20
+    assert compute_recovery_allowance_min(60, now - timedelta(minutes=10), now) is None  # NTES fresh
+    assert compute_recovery_allowance_min(45, now - timedelta(minutes=30), now) == 15  # min(20, 45//3)
+    assert compute_recovery_allowance_min(90, now - timedelta(minutes=45), now) == 20  # capped at 20
+
+    t_late_stale = TrainRun(
+        train_no="18477",
+        name="Kalinga Utkal Express",
+        category="EXPRESS",
+        direction=Direction.NORTH,
+        halts_at_mdnr=False,
+        delay_min=60,
+        eta_crossing_override=now + timedelta(minutes=38),  # ETA 14:38 -> closes 14:30; recovery 20m -> 14:10
+        station_times={"MDNR": {"arr": dep, "dep": dep + timedelta(minutes=1)}},
+        corridor_status="UPCOMING",
+        has_live_anchor=True,
+        ntes_last_updated=now - timedelta(minutes=35),
+    )
+    st_recovery = evaluate_crossing_state(crossing, [t_late_stale], now, "irctc.dev", 0)
+    assert st_recovery.state == CrossingState.CLEAR_OPEN
+    assert "could close from ~14:10 if late train recovers slack" in st_recovery.summary

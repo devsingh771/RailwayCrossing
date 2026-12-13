@@ -13,7 +13,7 @@ from backend.config import (
     OPENED_RECENTLY_WINDOW_SEC,
     STALE_FEED_SEC,
 )
-from backend.engine.eta import compute_closure_window
+from backend.engine.eta import compute_closure_window, compute_recovery_allowance_min
 from backend.engine.interval_merger import merge_closure_windows
 from backend.models import (
     ClosureWindow,
@@ -79,6 +79,25 @@ def _format_stale_ntes_warning(block: MergedClosureBlock | None, now: datetime) 
     if age_min is None:
         return ""
     return f" · ⚠️ NTES {age_min}m old — train position may be delayed further"
+
+
+def _format_early_recovery_warning(block: MergedClosureBlock | None, now: datetime) -> str:
+    """Warn if an upcoming stale+delayed train could close earlier by recovering schedule slack."""
+    if block is None:
+        return ""
+    earliest_close: datetime | None = None
+    for tr in block.trains:
+        allowance = compute_recovery_allowance_min(tr.delay_min, tr.ntes_last_updated, now)
+        if allowance is None:
+            continue
+        candidate = tr.close_start - timedelta(minutes=allowance)
+        if earliest_close is None or candidate < earliest_close:
+            earliest_close = candidate
+    if earliest_close is None:
+        return ""
+    if earliest_close <= now:
+        return " · could close early anytime if late train recovers slack"
+    return f" · could close from ~{earliest_close.strftime('%H:%M')} if late train recovers slack"
 
 
 def _overall_confidence(
@@ -172,6 +191,7 @@ def evaluate_crossing_state(
         )
         next_note = (
             f" · {_format_next_closure_note(next_block, now, include_remaining_min=True)}"
+            f"{_format_early_recovery_warning(next_block, now)}"
             if next_block is not None
             else ""
         )
@@ -222,7 +242,9 @@ def evaluate_crossing_state(
         sec_until_clear = max(0, int((clear_open_at - now).total_seconds()))
         mins_since_open = max(0, int((now - last_recent_block.end).total_seconds()) // 60)
         next_note = (
-            f" · {_format_next_closure_note(next_block, now)}{_format_stale_ntes_warning(next_block, now)}"
+            f" · {_format_next_closure_note(next_block, now)}"
+            f"{_format_early_recovery_warning(next_block, now)}"
+            f"{_format_stale_ntes_warning(next_block, now)}"
             if next_block is not None
             else ""
         )
@@ -256,6 +278,7 @@ def evaluate_crossing_state(
             upcoming_blocks=upcoming_blocks,
             summary=(
                 f"Clear Open · {_format_next_closure_note(next_block, now)}"
+                f"{_format_early_recovery_warning(next_block, now)}"
                 f"{_format_stale_ntes_warning(next_block, now)}"
             ),
         )

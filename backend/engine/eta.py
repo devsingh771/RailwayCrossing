@@ -8,6 +8,7 @@ from backend.config import (
     CLEARANCE_SEC_BY_CATEGORY,
     DEFAULT_CLEARANCE_SEC,
     DEFAULT_NONSTOP_MAX_CORRIDOR_MIN,
+    LIVE_STALE_NTES_EARLY_DELAY_MIN,
     MDNR_TO_FATAK_OFFSET_SEC,
     NONSTOP_MAX_CORRIDOR_MIN_BY_CATEGORY,
     NTES_STALE_LOW_AGE_MIN,
@@ -21,6 +22,20 @@ def _pick_time(stop_times: dict[str, datetime] | None, prefer: str) -> datetime 
         return None
     other = "arr" if prefer == "dep" else "dep"
     return stop_times.get(prefer) or stop_times.get(other)
+
+
+def compute_recovery_allowance_min(
+    delay_min: int,
+    ntes_last_updated: datetime | None,
+    now: datetime,
+) -> int | None:
+    """Return realistic slack recovery allowance (min) when delay > 20m and NTES > 20m stale."""
+    if delay_min <= LIVE_STALE_NTES_EARLY_DELAY_MIN or ntes_last_updated is None:
+        return None
+    if (now - ntes_last_updated).total_seconds() / 60.0 <= NTES_STALE_MEDIUM_AGE_MIN:
+        return None
+    allowance = min(20, delay_min // 3)
+    return allowance if allowance > 0 else None
 
 
 def _cap_confidence_for_stale_ntes(

@@ -36,6 +36,8 @@ from backend.config import (
     LIVE_STALE_NTES_EARLY_DELAY_MIN,
     LIVE_STALE_NTES_EARLY_LEAD_MIN,
     LIVE_STALE_NTES_EXTRA_CHECKS,
+    LIVE_STALE_NTES_FAR_HEARTBEAT_COOLDOWN_SEC,
+    LIVE_STALE_NTES_MAX_EARLY_LEAD_MIN,
     LIVE_STALE_NTES_POST_ETA_MIN,
     LIVE_STALE_NTES_RETRY_COOLDOWN_SEC,
     LIVE_STARTUP_LOOKBACK_MIN,
@@ -190,9 +192,11 @@ def _extract_train_delay_and_route(
         st_flag = str(stop.get("status") or "").strip().lower()
         if code == "MDNR":
             mdnr_stop = stop
-            if st_flag in ("passed", "departed", "crossed"):
+            if "pass" in st_flag or "depart" in st_flag or "cross" in st_flag:
                 passed_mdnr = True
-        elif code in downstream_codes and st_flag in ("passed", "current", "arrived", "departed"):
+        elif code in downstream_codes and (
+            "pass" in st_flag or "current" in st_flag or "arriv" in st_flag or "depart" in st_flag or "cross" in st_flag
+        ):
             reached_downstream = True
             passed_mdnr = True
 
@@ -333,7 +337,7 @@ def _extract_station_departure(
         if _extract_station_code(stop) == target_code:
             target_stop = stop
             st_flag = str(stop.get("status") or "").strip().lower()
-            if st_flag in ("passed", "departed", "crossed"):
+            if "pass" in st_flag or "depart" in st_flag or "cross" in st_flag:
                 target_passed = True
             break
 
@@ -357,7 +361,17 @@ def _extract_station_departure(
 
     if target_stop is not None:
         stop_date = _parse_stop_date(target_stop.get("date"), now.date())
-        for key in ("actualDeparture", "departs", "actualDep", "dep", "actualArrival", "arrives"):
+        for key in (
+            "actualDeparture",
+            "departs",
+            "actualDep",
+            "dep",
+            "passedAt",
+            "actualPass",
+            "actualTime",
+            "actualArrival",
+            "arrives",
+        ):
             raw_t = target_stop.get(key)
             if not raw_t:
                 continue
@@ -399,6 +413,29 @@ def _extract_flanking_departure(
         return None
     flanking_code = "MUD" if direction == Direction.NORTH else "MUZ"
     return _extract_station_departure(payload, flanking_code, now, run=run)
+
+
+def _compute_earliest_possible_eta(
+    payload: dict,
+    direction: Direction | None,
+    now: datetime,
+    run: TrainRun | None = None,
+) -> datetime | None:
+    """Compute physical lower-bound Fatak ETA using only adjacent/corridor stations (MUD/GZB or MUZ/MTC).
+
+    Uses actual departure for stopping trains and pass-by time for non-stopping trains at those stations.
+    """
+    if direction is None:
+        return None
+    if direction == Direction.NORTH:
+        candidates = (("MUD", LIVE_NONSTOP_MUD_TO_FATAK_MIN), ("GZB", 19))
+    else:
+        candidates = (("MUZ", LIVE_NONSTOP_MUZ_TO_FATAK_MIN), ("MTC", 15))
+    for station_code, min_run_min in candidates:
+        station_dt = _extract_station_departure(payload, station_code, now, run=run)
+        if station_dt is not None:
+            return station_dt + timedelta(minutes=min_run_min)
+    return None
 
 
 def _extract_freshness_metadata(
@@ -563,6 +600,7 @@ class _TrainTrackerState:
     last_checked_at: datetime | None = None
     last_error_at: datetime | None = None
     eta_override: datetime | None = None
+    earliest_eta: datetime | None = None
     api_updated_at: datetime | None = None
     ntes_last_updated: datetime | None = None
     current_location_label: str | None = None
@@ -583,6 +621,7 @@ class _TrainTrackerState:
             "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
             "last_error_at": self.last_error_at.isoformat() if self.last_error_at else None,
             "eta_override": self.eta_override.isoformat() if self.eta_override else None,
+            "earliest_eta": self.earliest_eta.isoformat() if self.earliest_eta else None,
             "api_updated_at": self.api_updated_at.isoformat() if self.api_updated_at else None,
             "ntes_last_updated": self.ntes_last_updated.isoformat() if self.ntes_last_updated else None,
             "current_location_label": self.current_location_label,
@@ -593,6 +632,7 @@ class _TrainTrackerState:
         last_chk = raw.get("last_checked_at")
         last_err = raw.get("last_error_at")
         eta_ovr = raw.get("eta_override")
+        earliest_raw = raw.get("earliest_eta")
         api_upd = raw.get("api_updated_at")
         ntes_upd = raw.get("ntes_last_updated")
         return cls(
@@ -610,6 +650,7 @@ class _TrainTrackerState:
             last_checked_at=datetime.fromisoformat(last_chk) if last_chk else None,
             last_error_at=datetime.fromisoformat(last_err) if last_err else None,
             eta_override=datetime.fromisoformat(eta_ovr) if eta_ovr else None,
+            earliest_eta=datetime.fromisoformat(earliest_raw) if earliest_raw else None,
             api_updated_at=datetime.fromisoformat(api_upd) if api_upd else None,
             ntes_last_updated=datetime.fromisoformat(ntes_upd) if ntes_upd else None,
             current_location_label=raw.get("current_location_label"),
@@ -652,6 +693,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         stale_ntes_post_eta_min: int = LIVE_STALE_NTES_POST_ETA_MIN,
         stale_ntes_early_delay_min: int = LIVE_STALE_NTES_EARLY_DELAY_MIN,
         stale_ntes_early_lead_min: int = LIVE_STALE_NTES_EARLY_LEAD_MIN,
+        stale_ntes_max_early_lead_min: int = LIVE_STALE_NTES_MAX_EARLY_LEAD_MIN,
+        stale_ntes_far_heartbeat_cooldown_sec: int = LIVE_STALE_NTES_FAR_HEARTBEAT_COOLDOWN_SEC,
         timeout_sec: int = 12,
         persist_path: Path | None = None,
         upstash_url: str | None = None,
@@ -680,6 +723,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.stale_ntes_post_eta_min = max(15, int(stale_ntes_post_eta_min))
         self.stale_ntes_early_delay_min = max(0, int(stale_ntes_early_delay_min))
         self.stale_ntes_early_lead_min = max(20, int(stale_ntes_early_lead_min))
+        self.stale_ntes_max_early_lead_min = max(
+            self.stale_ntes_early_lead_min, int(stale_ntes_max_early_lead_min)
+        )
+        self.stale_ntes_far_heartbeat_cooldown_sec = max(
+            self.stale_ntes_retry_cooldown_sec, int(stale_ntes_far_heartbeat_cooldown_sec)
+        )
         self.timeout_sec = timeout_sec
         self.persist_path = persist_path
         self._persist_mtime: float = 0.0
@@ -859,19 +908,34 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             and now >= sched_recheck_at
             and (tracker.last_checked_at is None or tracker.last_checked_at < sched_recheck_at)
         )
-        effective_lead_min = (
-            max(lead_min, self.stale_ntes_early_lead_min)
-            if (stale_ntes and tracker.latest_delay_min > self.stale_ntes_early_delay_min)
-            else lead_min
-        )
+        if stale_ntes and tracker.latest_delay_min > self.stale_ntes_early_delay_min:
+            proportional_lead = min(self.stale_ntes_max_early_lead_min, tracker.latest_delay_min // 2)
+            effective_lead_min = max(lead_min, self.stale_ntes_early_lead_min, proportional_lead)
+        else:
+            effective_lead_min = lead_min
         next_trigger = tracker.latest_eta - timedelta(minutes=effective_lead_min)
+        if tracker.earliest_eta is not None:
+            next_trigger = min(
+                next_trigger,
+                tracker.earliest_eta - timedelta(minutes=lead_min),
+            )
         if now < next_trigger and not approaching_sched:
             return False
 
         if tracker.last_checked_at is not None:
             elapsed = abs((now - tracker.last_checked_at).total_seconds())
             if stale_ntes:
-                cooldown_sec = self.stale_ntes_retry_cooldown_sec
+                far_anchor = (
+                    tracker.latest_eta
+                    if tracker.earliest_eta is None
+                    else min(tracker.latest_eta, tracker.earliest_eta)
+                )
+                is_far_stale = now < far_anchor - timedelta(minutes=self.stale_ntes_early_lead_min)
+                cooldown_sec = (
+                    self.stale_ntes_far_heartbeat_cooldown_sec
+                    if is_far_stale
+                    else self.stale_ntes_retry_cooldown_sec
+                )
             elif tracker.latest_delay_min > 3 and now < pre_closure_at:
                 cooldown_sec = LATE_FAR_RECHECK_COOLDOWN_SEC
             else:
@@ -1043,6 +1107,11 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 delay_min = max(0, int((new_eta - tracker.scheduled_eta).total_seconds() // 60))
 
         prev_checked_at = tracker.last_checked_at
+        tracker.earliest_eta = (
+            _compute_earliest_possible_eta(payload, run.direction, now, run=run)
+            if not passed_mdnr and not reached_downstream
+            else None
+        )
         tracker.passed_anchor = passed_mdnr or reached_downstream or (flanking_dep_dt is not None)
         tracker.latest_delay_min = delay_min
         tracker.latest_eta = new_eta
