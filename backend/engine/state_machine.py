@@ -219,6 +219,13 @@ def evaluate_crossing_state(
         sec_until_close = max(0, int((next_block.start - now).total_seconds()))
         if sec_until_close <= closing_soon_window_sec:
             mins = _ceil_min(sec_until_close)
+            following_block = upcoming_blocks[1] if len(upcoming_blocks) > 1 else None
+            following_note = (
+                f" · {_format_next_closure_note(following_block, now, include_remaining_min=True)}"
+                f"{_format_early_recovery_warning(following_block, now)}"
+                if following_block is not None
+                else ""
+            )
             return CrossingStatusResponse(
                 crossing=crossing,
                 state=CrossingState.CLOSING_SOON,
@@ -233,6 +240,7 @@ def evaluate_crossing_state(
                     f"Closing in ~{mins} min (at {next_block.start.strftime('%H:%M')}, "
                     f"{_format_closure_type_and_duration(next_block)}) · "
                     f"Approaching: {_format_train_list(next_block)}"
+                    f"{following_note}"
                     f"{_format_stale_ntes_warning(next_block, now)}"
                 ),
             )

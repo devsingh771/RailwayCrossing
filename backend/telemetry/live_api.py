@@ -885,7 +885,11 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             return False
 
         stale_ntes = self._is_stale_ntes(tracker, now)
-        post_eta_min = self.stale_ntes_post_eta_min if stale_ntes else 15
+        has_upstream_anchor = tracker.eta_override is not None and not tracker.passed_anchor
+        if stale_ntes:
+            post_eta_min = max(self.stale_ntes_post_eta_min, 60) if has_upstream_anchor else self.stale_ntes_post_eta_min
+        else:
+            post_eta_min = 60 if has_upstream_anchor else 15
         post_eta_cutoff = tracker.latest_eta + timedelta(minutes=post_eta_min)
         if tracker.checks_done == 0:
             cold_cutoff = tracker.scheduled_eta + timedelta(minutes=COLD_START_GRACE_MIN)
@@ -909,6 +913,16 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 return True
             if not tracker.final_window_check_done:
                 return now >= final_at
+            if has_upstream_anchor:
+                if now < flanking_at:
+                    return False
+                if (
+                    tracker.last_checked_at is not None
+                    and tracker.last_checked_at >= flanking_at
+                    and abs((now - tracker.last_checked_at).total_seconds()) < self.stale_ntes_retry_cooldown_sec
+                ):
+                    return False
+                return True
             return now >= flanking_at
 
         if pre_closure_due:
@@ -1095,11 +1109,30 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 anchor_travel = NONSTOP_GZB_TO_FATAK_MIN_BY_CATEGORY.get(
                     run.category, DEFAULT_NONSTOP_GZB_TO_FATAK_MIN
                 )
+                flanking_min = self.nonstop_mud_to_fatak_min
             else:
                 anchor_travel = NONSTOP_MTC_TO_FATAK_MIN_BY_CATEGORY.get(
                     run.category, DEFAULT_NONSTOP_MTC_TO_FATAK_MIN
                 )
-            new_eta = anchor_dep_dt + timedelta(minutes=anchor_travel)
+                flanking_min = self.nonstop_muz_to_fatak_min
+            anchor_eta = anchor_dep_dt + timedelta(minutes=anchor_travel)
+            delay_eta = tracker.scheduled_eta + timedelta(minutes=delay_min)
+            new_eta = delay_eta if delay_eta > anchor_eta + timedelta(minutes=2) else anchor_eta
+
+            # While still upstream of MUD/MUZ and MDNR, never freeze ETA in the past (or <5m out on stale NTES).
+            max_anchor_eta = anchor_dep_dt + timedelta(minutes=90)
+            ntes_is_stale_now = (
+                tracker.ntes_last_updated is not None
+                and (now - tracker.ntes_last_updated).total_seconds() / 60.0 > self.stale_ntes_age_min
+            )
+            if now <= max_anchor_eta and (
+                now >= new_eta
+                or (ntes_is_stale_now and new_eta < now + timedelta(minutes=5))
+            ):
+                slid_eta = min(max_anchor_eta, now + timedelta(minutes=flanking_min))
+                if slid_eta > new_eta:
+                    new_eta = slid_eta
+            delay_min = max(delay_min, int((new_eta - tracker.scheduled_eta).total_seconds() // 60))
             tracker.eta_override = new_eta
         else:
             tracker.eta_override = None
@@ -1139,8 +1172,20 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         in_flanking_confirm_window = now >= flanking_confirm_dt
 
         # Evaluate T - final_check_min (11m) completion strictly against UPDATED live ETA (or passed status).
-        # Keep T - 11m pre-closure check, then allow 1 follow-up check around T - 5m until MUD/MUZ/MDNR passes
-        # (unless NTES is stale >17m, which unlocks & allows up to +4 retries every 8m).
+        # Keep T - 11m pre-closure check, then allow follow-up checks at T - 5m until MUD/MUZ/MDNR passes
+        # (and for stale NTES on upstream GZB/MTC anchors, allow up to 10 retries every 8m within +90m).
+        is_upstream_anchor = (
+            anchor_dep_dt is not None
+            and not passed_mdnr
+            and not reached_downstream
+            and flanking_dep_dt is None
+        )
+        within_anchor_stall_cap = (
+            anchor_dep_dt is not None
+            and now <= anchor_dep_dt + timedelta(minutes=90)
+        )
+        max_anchor_stale_checks = max(self.stale_ntes_extra_checks, 10)
+
         if passed_mdnr or reached_downstream:
             tracker.locked_until_final = True
             tracker.final_window_check_done = True
@@ -1149,7 +1194,9 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             if not stale_ntes:
                 tracker.locked_until_final = True
                 tracker.final_window_check_done = True
-                if tracker.passed_anchor or in_flanking_confirm_window:
+                if tracker.passed_anchor or (
+                    in_flanking_confirm_window and (not is_upstream_anchor or not within_anchor_stall_cap)
+                ):
                     tracker.final_check_done = True
                 else:
                     tracker.final_check_done = False
@@ -1159,8 +1206,13 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 )
                 if was_already_in_final:
                     tracker.stale_extra_checks += 1
-                total_cap = self.max_checks_per_train + self.stale_ntes_extra_checks
-                if tracker.stale_extra_checks >= self.stale_ntes_extra_checks or tracker.checks_done >= total_cap:
+                extra_cap = (
+                    max_anchor_stale_checks
+                    if (is_upstream_anchor and within_anchor_stall_cap)
+                    else self.stale_ntes_extra_checks
+                )
+                total_cap = self.max_checks_per_train + extra_cap
+                if tracker.stale_extra_checks >= extra_cap or tracker.checks_done >= total_cap:
                     tracker.locked_until_final = True
                     tracker.final_check_done = True
                 else:
@@ -1174,7 +1226,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             # Stale NTES (>17m) before T - 11m: never lock early on stale zero/low delay
             tracker.locked_until_final = False
             tracker.final_window_check_done = False
-            if tracker.checks_done >= self.max_checks_per_train + self.stale_ntes_extra_checks:
+            extra_cap = (
+                max_anchor_stale_checks
+                if (is_upstream_anchor and within_anchor_stall_cap)
+                else self.stale_ntes_extra_checks
+            )
+            if tracker.checks_done >= self.max_checks_per_train + extra_cap:
                 tracker.locked_until_final = True
                 tracker.final_check_done = True
         elif tracker.checks_done >= self.max_checks_per_train:

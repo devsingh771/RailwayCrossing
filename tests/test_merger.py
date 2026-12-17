@@ -184,12 +184,20 @@ def test_next_closure_summary_shows_single_vs_merged_and_duration() -> None:
     assert "min closure" in st_merged.summary
     assert f"till {st_merged.next_block.end.strftime('%H:%M')}" in st_merged.summary
 
-    # 3. CLOSING_SOON also mentions closure type, duration, and reopen time
+    # 3. CLOSING_SOON also mentions closure type, duration, reopen time, and following closure if present
     now_soon = datetime(2026, 12, 3, 14, 11, tzinfo=IST)
     st_soon = evaluate_crossing_state(crossing, [t_m1, t_m2], now_soon, "simulator", 0)
     assert st_soon.state == CrossingState.CLOSING_SOON
     assert "merged closure (2 trains)" in st_soon.summary
     assert f"till {st_soon.next_block.end.strftime('%H:%M')}" in st_soon.summary
+
+    t_next = _make_train("64555", "MEMU", Direction.SOUTH, "14:55")
+    st_soon_with_next = evaluate_crossing_state(crossing, [t_single, t_next], now_soon, "simulator", 0)
+    assert st_soon_with_next.state == CrossingState.CLOSING_SOON
+    following_blk = st_soon_with_next.upcoming_blocks[1]
+    expected_follow_hm = following_blk.start.strftime("%H:%M")
+    expected_follow_min = (int((following_blk.start - now_soon).total_seconds()) + 59) // 60
+    assert f"Next closure at {expected_follow_hm} (in ~{expected_follow_min} min" in st_soon_with_next.summary
 
     # 4. CLOSED mentions next closure time and remaining time from now when upcoming train exists
     t_next = _make_train("64555", "MEMU", Direction.SOUTH, "14:55")

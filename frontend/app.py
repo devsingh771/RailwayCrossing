@@ -381,10 +381,12 @@ def _format_summary_html(summary: str) -> str:
 
     if formatted.startswith("Closing in "):
         highlights = (
-            (r"\b(at \d{2}:\d{2})\b", "#dc3545", "#ffffff"),
+            (r"\b(\d{2}:\d{2} \(in ~\d+ min)\b", "#0d9488", "#ffffff"),
+            (r"\b(at \d{2}:\d{2})(?! \(in ~\d+ min)\b", "#dc3545", "#ffffff"),
             (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
             (r"(single closure)", "#2563eb", "#ffffff"),
             (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
+            (r"(could close [^·]+)", "#ea580c", "#ffffff"),
             (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
         )
     else:

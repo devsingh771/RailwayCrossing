@@ -476,10 +476,12 @@ def test_ui_stale_ntes_warning_rendering() -> None:
     closing_merged = (
         "Closing in ~3 min (at 15:25, merged closure (2 trains), ~15 min closure (till 15:40)) "
         "· Approaching: 14682 Test Exp (N), 14522 Int (S) "
+        "· Next closure at 16:05 (in ~43 min · single closure, ~9 min closure (till 16:14): 64555 MEMU (N)) "
         "· ⚠️ NTES 24m old — train position may be delayed further"
     )
     rendered_cm = _format_summary_html(closing_merged)
     assert "background:#dc3545;" in rendered_cm and ">at 15:25</span>" in rendered_cm
+    assert "background:#0d9488;" in rendered_cm and ">16:05 (in ~43 min</span>" in rendered_cm
     assert "background:#7c3aed;" in rendered_cm and ">merged closure (2 trains)</span>" in rendered_cm
     assert "background:#ffc107;" in rendered_cm and ">~15 min closure (till 15:40)</span>" in rendered_cm
     assert "background:#d97706;" in rendered_cm and "⚠️ NTES 24m old" in rendered_cm

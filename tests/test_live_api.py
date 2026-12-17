@@ -1780,3 +1780,148 @@ def test_option2_flanking_confirmation_at_t_minus_5m_after_t_minus_11m() -> None
         cur_now = datetime(2026, 12, 3, 13, 27, tzinfo=IST)
         p2.get_corridor_trains(now=cur_now)
         assert len(early_calls) == 1
+
+
+def test_golden_temple_mail_stuck_at_gzb_with_stale_ntes_tracks_until_1630(tmp_path) -> None:
+    """Reproduces 12903 Golden Temple Mail (non-stop GZB -> MTC) stuck after GZB with stale NTES:
+    - GZB departed 15:32 (+47m) -> initial anchor ETA 15:55.
+    - While still stuck at GZB past 15:55 with stale NTES, ETA slides forward (now + 7m) instead of
+      falsely flipping OPEN, and 8m polling continues past 4 stale checks until MUD passes at 16:23 (ETA 16:30).
+    """
+    crossing = get_primary_crossing()
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "gt12903.json")
+    calls_12903: list[datetime] = []
+    stage = {"mode": "stuck_gzb"}
+
+    def _side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "12903":
+            calls_12903.append(cur_now)
+            if stage["mode"] == "stuck_gzb":
+                return _mock_response(
+                    {
+                        "success": True,
+                        "data": {
+                            "trainNumber": "12903",
+                            "currentLocation": "Ghaziabad",
+                            "locationStatus": "departed from",
+                            "lastUpdated": "03 Dec 2026 15:32",
+                            "currentDelayMin": 47,
+                            "stops": [
+                                {"stationCode": "GZB", "date": "03-Dec", "actualDeparture": "15:32", "status": "departed"},
+                                {"stationCode": "MTC", "status": "upcoming"},
+                            ],
+                        },
+                    }
+                )
+            if stage["mode"] == "passed_mud":
+                return _mock_response(
+                    {
+                        "success": True,
+                        "data": {
+                            "trainNumber": "12903",
+                            "currentLocation": "Muradnagar",
+                            "locationStatus": "passed",
+                            "lastUpdated": "03 Dec 2026 16:24",
+                            "currentDelayMin": 82,
+                            "stops": [
+                                {"stationCode": "GZB", "date": "03-Dec", "actualDeparture": "15:32", "status": "departed"},
+                                {"stationCode": "MUD", "date": "03-Dec", "passedAt": "16:23", "status": "passed"},
+                                {"stationCode": "MTC", "status": "upcoming"},
+                            ],
+                        },
+                    }
+                )
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "12903",
+                        "currentLocation": "Mohiuddinpur",
+                        "locationStatus": "passed",
+                        "lastUpdated": "03 Dec 2026 16:33",
+                        "currentDelayMin": 82,
+                        "stops": [
+                            {"stationCode": "GZB", "date": "03-Dec", "actualDeparture": "15:32", "status": "departed"},
+                            {"stationCode": "MDNR", "date": "03-Dec", "passedAt": "16:30", "status": "passed"},
+                            {"stationCode": "MUZ", "date": "03-Dec", "passedAt": "16:33", "status": "passed"},
+                        ],
+                    },
+                }
+            )
+        return _mock_response({"success": True, "data": {"trainNumber": t_no, "currentDelayMin": 0}})
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # 15:35 -> GZB dep 15:32 + 23m = 15:55
+        cur_now = datetime(2026, 12, 3, 15, 35, tzinfo=IST)
+        runs, _, _ = provider.get_corridor_trains(now=cur_now)
+        r0 = next(r for r in runs if r.train_no == "12903")
+        assert compute_closure_window(r0, crossing).eta_crossing == datetime(2026, 12, 3, 15, 55, tzinfo=IST)
+
+        # 15:44 (T-11m) and 15:50 (T-5m, NTES 18m old -> stale)
+        cur_now = datetime(2026, 12, 3, 15, 44, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        cur_now = datetime(2026, 12, 3, 15, 50, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+
+        # 15:58, 16:06, 16:14, 16:22 (past 15:55 and past 4 stale checks!) -> keeps sliding forward and polling!
+        for hh, mm in ((15, 58), (16, 6), (16, 14), (16, 22)):
+            cur_now = datetime(2026, 12, 3, hh, mm, tzinfo=IST)
+            runs_s, src_s, age_s = provider.get_corridor_trains(now=cur_now)
+            r_s = next(r for r in runs_s if r.train_no == "12903")
+            w_s = compute_closure_window(r_s, crossing, now=cur_now)
+            assert w_s.eta_crossing == cur_now + timedelta(minutes=7)
+            st_s = evaluate_crossing_state(crossing, runs_s, cur_now, src_s, age_s)
+            assert st_s.state != CrossingState.OPENED_RECENTLY
+
+        # At 16:30, polling is STILL active (was NOT killed at 16:16!) and catches MUD passed at 16:23 -> ETA 16:30
+        stage["mode"] = "passed_mud"
+        cur_now = datetime(2026, 12, 3, 16, 30, tzinfo=IST)
+        runs_m, src_m, age_m = provider.get_corridor_trains(now=cur_now)
+        r_m = next(r for r in runs_m if r.train_no == "12903")
+        w_m = compute_closure_window(r_m, crossing, now=cur_now)
+        assert w_m.eta_crossing == datetime(2026, 12, 3, 16, 30, tzinfo=IST)
+        st_m = evaluate_crossing_state(crossing, runs_m, cur_now, src_m, age_m)
+        assert st_m.state == CrossingState.CLOSED
+
+        # 16:34 -> reaches downstream MUZ -> locks final_check_done
+        stage["mode"] = "passed_downstream"
+        cur_now = datetime(2026, 12, 3, 16, 34, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now, force_refresh=True)
+        tr = next(v for (k, v) in provider._trackers.items() if k[1].endswith(":12903"))
+        assert tr.final_check_done is True
+
+
+def test_gzb_anchor_respects_growing_delay_min_above_anchor_eta(tmp_path) -> None:
+    """If GZB departed at 15:32 (anchor ETA 15:55) but later currentDelayMin grows to +75m (16:22),
+    live delay must push ETA forward to ~16:22 rather than staying frozen at 15:55."""
+    crossing = get_primary_crossing()
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "gt_delay.json")
+    cur_now = datetime(2026, 12, 3, 15, 58, tzinfo=IST)
+
+    def _side_effect(url: str, **kwargs):
+        if "/live/12903" in url:
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "12903",
+                        "currentLocation": "Ghaziabad",
+                        "locationStatus": "departed from",
+                        "lastUpdated": "03 Dec 2026 15:57",
+                        "currentDelayMin": 75,
+                        "stops": [
+                            {"stationCode": "GZB", "date": "03-Dec", "actualDeparture": "15:32", "status": "departed"},
+                        ],
+                    },
+                }
+            )
+        return _mock_response({"success": True, "data": {"currentDelayMin": 0}})
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        runs, src, age = provider.get_corridor_trains(now=cur_now, force_refresh=True)
+        r_12903 = next(r for r in runs if r.train_no == "12903")
+        w_12903 = compute_closure_window(r_12903, crossing, now=cur_now)
+        assert w_12903.eta_crossing > datetime(2026, 12, 3, 16, 20, tzinfo=IST)
+        st = evaluate_crossing_state(crossing, runs, cur_now, src, age)
+        assert st.state == CrossingState.CLEAR_OPEN
