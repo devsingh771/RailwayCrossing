@@ -170,7 +170,7 @@ def test_fastapi_forwards_irctc_header() -> None:
         assert "irctc.dev" in body["telemetry_source"]
 
 
-def test_force_refresh_checks_single_closest_train_only() -> None:
+def test_force_refresh_checks_closest_and_all_due_trains() -> None:
     provider = LiveApiTelemetryProvider(api_key="test-key-123")
     called_urls: list[str] = []
 
@@ -179,18 +179,75 @@ def test_force_refresh_checks_single_closest_train_only() -> None:
         t_no = url.rsplit("/", 1)[-1]
         return _mock_response({"success": True, "data": {"trainNo": t_no, "delay": {"currentDelayMin": 5}}})
 
-    # At 11:27 IST on Thu Dec 3, closest upcoming train is 14682 (11:39 MDNR)
+    # At 11:27 IST on Thu Dec 3, closest upcoming train is 14682 (11:39 MDNR),
+    # and all other trains due in their lead/cold-start window are also checked.
     with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
         runs, src, age = provider.get_corridor_trains(
             now=datetime(2026, 12, 3, 11, 27, tzinfo=IST),
             force_refresh=True,
         )
-        assert len(called_urls) == 1
-        assert called_urls[0].endswith("/14682")
+        assert any(u.endswith("/14682") for u in called_urls)
+        assert {"14682", "14522", "20411", "14309"}.issubset(
+            {u.rsplit("/", 1)[-1] for u in called_urls}
+        )
         assert age == 0
         assert "14682" in src
         t14682 = next(r for r in runs if r.train_no == "14682")
         assert t14682.delay_min == 5  # Zero default API update lag offset
+
+        # When no trains are in a lead window (e.g. 04:50), Refresh Now checks only the 1 closest upcoming train.
+        called_urls.clear()
+        _, src_single, _ = provider.get_corridor_trains(
+            now=datetime(2026, 12, 3, 4, 50, tzinfo=IST),
+            force_refresh=True,
+        )
+        assert len(called_urls) == 1
+        assert "(1 call)" in src_single
+
+
+def test_morning_cluster_checks_all_trains_in_20m_lead_on_open_and_refresh(tmp_path) -> None:
+    """At 10:24 on Thu, 18478 (10:22), 14522 (10:33), and 20411 (10:39) are all within 20m of ETA.
+    Both initial open (even during 60m startup cooldown) and Refresh Now must check all of them.
+    """
+    t_open = datetime(2026, 12, 17, 10, 24, tzinfo=IST)
+    p1 = LiveApiTelemetryProvider(api_key="test-key-123", persist_path=tmp_path / "open.json")
+    # Simulate an earlier startup scan 30m ago (inside 60m cooldown)
+    p1._last_startup_scan_at = t_open - timedelta(minutes=30)
+    called_open: list[str] = []
+
+    def _side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        called_open.append(t_no)
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "trainNo": t_no,
+                    "lastUpdated": "17 Dec 2026 10:22",
+                    "delay": {"currentDelayMin": 25},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        # 1. initial_open pattern from frontend: force_refresh=False, startup_scan=True
+        runs, _, _ = p1.get_corridor_trains(now=t_open, force_refresh=False, startup_scan=True)
+        for train_no in ("18478", "14522", "20411"):
+            assert train_no in called_open
+            r = next(run for run in runs if run.train_no == train_no)
+            assert r.delay_min == 25
+            assert r.ntes_last_updated is not None
+
+    # 2. Refresh Now pattern: force_refresh=True also checks all due trains in the 20m window
+    p2 = LiveApiTelemetryProvider(api_key="test-key-123", persist_path=tmp_path / "refresh.json")
+    called_open.clear()
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
+        runs2, _, _ = p2.get_corridor_trains(now=t_open, force_refresh=True, startup_scan=False)
+        for train_no in ("18478", "14522", "20411"):
+            assert train_no in called_open
+            r = next(run for run in runs2 if run.train_no == train_no)
+            assert r.delay_min == 25
+            assert r.ntes_last_updated is not None
 
 
 def test_no_live_data_404_does_not_mark_feed_unknown() -> None:
@@ -207,16 +264,16 @@ def test_no_live_data_404_does_not_mark_feed_unknown() -> None:
     with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
         now = datetime(2026, 12, 4, 11, 42, tzinfo=IST)
         runs, src, age = provider.get_corridor_trains(now=now, force_refresh=True)
-        assert len(calls) == 1
-        first_url = calls[0]
+        assert len(calls) >= 1
+        checked_urls = set(calls)
         assert age == 0
         assert "no live run" in src
         status = evaluate_crossing_state(get_primary_crossing(), runs, now, src, age)
         assert status.state != CrossingState.UNKNOWN
 
-        # Subsequent normal check must NOT retry the NO_LIVE_DATA train
+        # Subsequent normal check must NOT retry any NO_LIVE_DATA train
         provider.get_corridor_trains(now=now)
-        assert first_url not in calls[1:]
+        assert not (checked_urls & set(calls[len(checked_urls):]))
         count_after_second = len(calls)
 
         # Third call at same timestamp makes 0 new calls (all NO_LIVE_DATA trains are skipped)

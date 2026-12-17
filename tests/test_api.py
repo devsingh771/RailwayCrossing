@@ -292,6 +292,53 @@ def test_next_state_transition_dt_covers_all_states() -> None:
     assert st_opened.state.value == "OPENED_RECENTLY"
 
 
+def test_watcher_wake_dt_polls_approaching_and_closed_trains() -> None:
+    from datetime import datetime, timedelta
+    from backend.config import IST
+    from backend.data_loader import get_primary_crossing
+    from backend.engine.state_machine import evaluate_crossing_state
+    from backend.telemetry.simulator import SimulatorTelemetryProvider
+    from frontend.app import _next_live_poll_dt, _next_watcher_wake_dt
+
+    crossing = get_primary_crossing()
+    sim = SimulatorTelemetryProvider()
+
+    # 1. CLEAR_OPEN with 14522 at 10:33:30 (33.5m away at 10:00) -> wakes in 60s (10:01), NOT 10:20
+    now_approach = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+    runs_a, _, age_a = sim.get_corridor_trains(now=now_approach)
+    st_approach = evaluate_crossing_state(
+        crossing, runs_a, now_approach, "irctc.dev direction-aware (0 new calls; 0 tracked)", age_a
+    )
+    assert st_approach.state.value == "CLEAR_OPEN"
+    assert _next_live_poll_dt(st_approach) == now_approach + timedelta(seconds=60)
+    assert _next_watcher_wake_dt(st_approach) == now_approach + timedelta(seconds=60)
+
+    # 2. CLOSED (10:26 for 14522's 10:25:30-10:34:40 block) -> still wakes in 60s (10:27), NOT 10:34:41
+    now_closed = datetime(2026, 12, 17, 10, 26, tzinfo=IST)
+    runs_c, _, age_c = sim.get_corridor_trains(now=now_closed)
+    st_closed = evaluate_crossing_state(
+        crossing, runs_c, now_closed, "irctc.dev direction-aware (0 new calls; 0 tracked)", age_c
+    )
+    assert st_closed.state.value == "CLOSED"
+    assert _next_watcher_wake_dt(st_closed) == now_closed + timedelta(seconds=60)
+
+    # 3. Quiet gap > 40m out (04:30 before 54474 at 06:12:30) -> sleeps until eta - 40m (05:32:30)
+    now_quiet = datetime(2026, 12, 17, 4, 30, tzinfo=IST)
+    runs_q, _, age_q = sim.get_corridor_trains(now=now_quiet)
+    st_quiet = evaluate_crossing_state(
+        crossing, runs_q, now_quiet, "irctc.dev direction-aware (0 new calls; 0 tracked)", age_q
+    )
+    expected_watch = st_quiet.next_block.trains[0].eta_crossing - timedelta(minutes=40)
+    assert _next_live_poll_dt(st_quiet) == expected_watch
+    assert _next_watcher_wake_dt(st_quiet) == expected_watch
+
+    # 4. Missing API key -> live polling disabled (_next_live_poll_dt returns None)
+    st_nokey = evaluate_crossing_state(
+        crossing, runs_a, now_approach, "live_api (irctc.dev API key not set - scheduled fallback)", 999
+    )
+    assert _next_live_poll_dt(st_nokey) is None
+
+
 def test_mobile_table_html_scroll_and_escaping() -> None:
     from frontend.app import _build_mobile_table_html, _get_master_chart_df
 

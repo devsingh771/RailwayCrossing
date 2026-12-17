@@ -1320,19 +1320,16 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     closest_train_no = closest_run.train_no
                     to_fetch.append((closest_run, closest_tracker, scoped_id))
 
-            if not force_refresh or effective_startup_scan:
-                already_queued = {sid for _, _, sid in to_fetch}
-                for run, tracker, scoped_id in run_entries:
-                    if scoped_id in already_queued:
-                        continue
-                    should_call = (
-                        self._should_query_startup(tracker, now) if effective_startup_scan else False
-                    ) or (
-                        False if force_refresh else self._should_query_now(tracker, self._lead_minutes(run), now)
-                    )
-                    if should_call:
-                        to_fetch.append((run, tracker, scoped_id))
-                        already_queued.add(scoped_id)
+            already_queued = {sid for _, _, sid in to_fetch}
+            for run, tracker, scoped_id in run_entries:
+                if scoped_id in already_queued:
+                    continue
+                should_call = (
+                    self._should_query_startup(tracker, now) if effective_startup_scan else False
+                ) or self._should_query_now(tracker, self._lead_minutes(run), now)
+                if should_call:
+                    to_fetch.append((run, tracker, scoped_id))
+                    already_queued.add(scoped_id)
 
         attempted = len(to_fetch)
         fetched_results: list[tuple[TrainRun, _TrainTrackerState, str, dict, str | None]] = []
@@ -1421,6 +1418,11 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         no_data_note = f"; no live run for {', '.join(no_data_trains)}" if no_data_trains else ""
         if force_refresh and closest_train_no and attempted == 1:
             source = f"irctc.dev Refresh Now -> checked train {closest_train_no} (1 call{no_data_note})"
+        elif force_refresh and closest_train_no and attempted > 1 and not effective_startup_scan:
+            source = (
+                f"irctc.dev Refresh Now -> checked train {closest_train_no} + "
+                f"{attempted - 1} due ({succeeded} ok{no_data_note}; {len(live_scoped_ids)} tracked)"
+            )
         elif effective_startup_scan and attempted > 0:
             source = f"irctc.dev startup 2h scan ({succeeded} ok{no_data_note}; {len(live_scoped_ids)} tracked)"
         elif attempted == 0:

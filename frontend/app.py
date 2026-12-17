@@ -536,6 +536,11 @@ def _render_live_timer_header(
     )
 
 
+LIVE_APPROACH_POLL_INTERVAL_SEC = 60
+LIVE_APPROACH_WATCH_WINDOW_MIN = 40
+LIVE_DELAYED_WATCH_WINDOW_MIN = 60
+
+
 def _next_state_transition_dt(
     status: CrossingStatusResponse,
     closing_soon_window_sec: int = CLOSING_SOON_WINDOW_SEC,
@@ -554,6 +559,52 @@ def _next_state_transition_dt(
     if not candidates:
         return None
     return min(candidates) + timedelta(seconds=1)
+
+
+def _next_live_poll_dt(
+    status: CrossingStatusResponse,
+    poll_interval_sec: int = LIVE_APPROACH_POLL_INTERVAL_SEC,
+    approach_window_min: int = LIVE_APPROACH_WATCH_WINDOW_MIN,
+    delayed_window_min: int = LIVE_DELAYED_WATCH_WINDOW_MIN,
+) -> datetime | None:
+    """Return next periodic wake-up timestamp for live API lead-window checks (T-20m/18m/11m/5m)."""
+    if "not set" in status.telemetry_source:
+        return None
+
+    now = status.evaluated_at
+    blocks = ([status.active_block] if status.active_block else []) + status.upcoming_blocks
+    earliest_watch_start: datetime | None = None
+
+    for blk in blocks:
+        for tr in blk.trains:
+            watch_min = delayed_window_min if tr.delay_min > 20 else approach_window_min
+            watch_start = tr.eta_crossing - timedelta(minutes=watch_min)
+            watch_end = tr.eta_crossing + timedelta(minutes=15)
+            if now > watch_end:
+                continue
+            if now >= watch_start:
+                return now + timedelta(seconds=poll_interval_sec)
+            if earliest_watch_start is None or watch_start < earliest_watch_start:
+                earliest_watch_start = watch_start
+
+    return earliest_watch_start
+
+
+def _next_watcher_wake_dt(
+    status: CrossingStatusResponse,
+    closing_soon_window_sec: int = CLOSING_SOON_WINDOW_SEC,
+    poll_interval_sec: int = LIVE_APPROACH_POLL_INTERVAL_SEC,
+) -> datetime | None:
+    """Wake at the earliest of next crossing state change or next approaching-train live poll."""
+    candidates = [
+        dt
+        for dt in (
+            _next_state_transition_dt(status, closing_soon_window_sec=closing_soon_window_sec),
+            _next_live_poll_dt(status, poll_interval_sec=poll_interval_sec),
+        )
+        if dt is not None
+    ]
+    return min(candidates) if candidates else None
 
 
 @st.fragment(run_every=2)
@@ -933,7 +984,7 @@ def main() -> None:
         and (mode == "live_api")
         and (not st.session_state["startup_scan_done"])
     )
-    force_refresh = manual_refresh or initial_open
+    force_refresh = manual_refresh
     force_traffic_refresh = manual_refresh
     startup_scan = initial_open
 
@@ -989,13 +1040,13 @@ def main() -> None:
                     {
                         "Train No": tr.train_no,
                         "Name": tr.train_name,
+                        "Gate Closes": _format_eta_range_cell(tr.close_start, recovery_min),
                         "Live Location": getattr(tr, "current_location_label", None) or "—",
                         "NTES Updated": _format_ntes_updated_cell(tr, status.evaluated_at),
                         "Confidence": conf_label,
                         "Halts MDNR": "Yes" if tr.halts_at_mdnr else "No (Non-Stop)",
                         "Delay (m)": tr.delay_min,
                         "ETA Fatak": _format_eta_range_cell(tr.eta_crossing, recovery_min),
-                        "Gate Closes": _format_eta_range_cell(tr.close_start, recovery_min),
                         "Gate Opens": tr.close_end.strftime("%H:%M:%S"),
                         "Dir": tr.direction.value,
                         "Source": "Live (irctc.dev)" if getattr(tr, "has_live_anchor", False) else "Scheduled",
@@ -1109,7 +1160,7 @@ def main() -> None:
     )
 
     if clock_mode == "Current IST Time":
-        next_wake = _next_state_transition_dt(status, CLOSING_SOON_WINDOW_SEC)
+        next_wake = _next_watcher_wake_dt(status, CLOSING_SOON_WINDOW_SEC)
         st.session_state["watch_until_iso"] = next_wake.isoformat() if next_wake else None
         _state_transition_watcher()
     else:
