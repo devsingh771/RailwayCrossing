@@ -10,6 +10,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 import folium
 import pandas as pd
@@ -47,6 +48,7 @@ from backend.data_loader import get_primary_crossing, load_corridor, load_train_
 from backend.engine.eta import compute_closure_window, compute_recovery_allowance_min
 from backend.engine.state_machine import evaluate_crossing_state
 from backend.models import (
+    ClosureWindow,
     Corridor,
     CrossingState,
     CrossingStatusResponse,
@@ -65,6 +67,7 @@ from backend.traffic.resolver import fetch_fatak_traffic
 
 RAW_BACKEND_URL = os.getenv("BACKEND_URL", "").strip()
 BACKEND_URL = RAW_BACKEND_URL or "http://127.0.0.1:8000"
+WHEREISMYTRAIN_STATUS_BASE_URL = "https://whereismytrain.org.in/status"
 
 STATE_STYLES: dict[str, dict[str, str]] = {
     "CLEAR_OPEN": {"bg": "#0f5132", "border": "#198754", "badge": "CLEAR OPEN", "map_color": "green"},
@@ -405,6 +408,86 @@ def _format_summary_html(summary: str) -> str:
     return formatted
 
 
+def _build_whereismytrain_url(train_no: str) -> str:
+    """Return the live status webpage URL on whereismytrain.org.in for a train number."""
+    clean = str(train_no).strip()
+    if not clean:
+        return ""
+    return f"{WHEREISMYTRAIN_STATUS_BASE_URL}/{quote(clean, safe='')}"
+
+
+def _get_closing_trains_for_tracking(
+    status: CrossingStatusResponse,
+) -> tuple[str, list[ClosureWindow]]:
+    """Select unique trains from the active closure block, or the next upcoming closure block."""
+    if status.active_block and status.active_block.trains:
+        label = "Closing Fatak Now"
+        candidates = status.active_block.trains
+    elif status.next_block and status.next_block.trains:
+        label = (
+            "Closing Soon"
+            if status.state == CrossingState.CLOSING_SOON
+            else "Next Closing Train"
+        )
+        candidates = status.next_block.trains
+    else:
+        return "", []
+
+    unique_trains: list[ClosureWindow] = []
+    seen: set[str] = set()
+    for tr in candidates:
+        t_no = tr.train_no.strip()
+        if not t_no or t_no in seen:
+            continue
+        seen.add(t_no)
+        unique_trains.append(tr)
+    return label, unique_trains
+
+
+@st.dialog("Live Train Tracking", width="large")
+def _show_live_train_tracker_dialog(train_no: str, train_name: str, url: str) -> None:
+    """Render the embedded whereismytrain.org.in live status webpage only when opened by click."""
+    st.markdown(
+        f"**{train_no} · {train_name}** &nbsp;·&nbsp; "
+        f"[Open in new tab ↗]({url})"
+    )
+    if hasattr(st, "iframe"):
+        st.iframe(url, height=540)
+    else:
+        components.iframe(url, height=540, scrolling=True)
+
+
+def _render_closing_train_tracker_links(status: CrossingStatusResponse) -> None:
+    """Render compact clickable links for the closing fatak train(s) that open an embedded tracker on click."""
+    label, trains = _get_closing_trains_for_tracking(status)
+    if not trains:
+        return
+
+    with st.container(
+        key="closing-train-links",
+        horizontal=True,
+        vertical_alignment="center",
+        gap="small",
+    ):
+        st.markdown(
+            f'<span style="font-size:13px; color:#94a3b8; font-weight:600; white-space:nowrap;">'
+            f'🚆 {html.escape(label)}:</span>',
+            unsafe_allow_html=True,
+        )
+        for tr in trains:
+            url = _build_whereismytrain_url(tr.train_no)
+            if not url:
+                continue
+            if st.button(
+                f"{tr.train_no} · {tr.train_name} ↗",
+                key=f"track_closing_train_{tr.train_no}",
+                type="tertiary",
+                width="content",
+                help=f"Click to open embedded live tracking ({url})",
+            ):
+                _show_live_train_tracker_dialog(tr.train_no, tr.train_name, url)
+
+
 def _render_live_timer_header(
     status: CrossingStatusResponse,
     clock_mode: str,
@@ -437,6 +520,8 @@ def _render_live_timer_header(
         """,
         unsafe_allow_html=True,
     )
+
+    _render_closing_train_tracker_links(status)
 
     components.html(
         f"""
@@ -923,6 +1008,26 @@ def main() -> None:
         }
         .fatak-table tbody tr:hover {
             background: #1f2630;
+        }
+        .st-key-closing-train-links {
+            margin: 2px 0 8px 0;
+        }
+        .st-key-closing-train-links button {
+            padding: 3px 10px !important;
+            min-height: 0 !important;
+            font-size: 13px !important;
+            font-weight: 600 !important;
+            color: #38bdf8 !important;
+            background: rgba(15, 23, 42, 0.75) !important;
+            border: 1px solid rgba(56, 189, 248, 0.4) !important;
+            border-radius: 999px !important;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+        }
+        .st-key-closing-train-links button:hover {
+            background: rgba(2, 132, 199, 0.25) !important;
+            border-color: #38bdf8 !important;
+            color: #7dd3fc !important;
         }
         @media (max-width: 768px) {
             .fatak-table {

@@ -497,3 +497,151 @@ def test_ui_stale_ntes_warning_rendering() -> None:
     assert "background:#0d9488;" in rendered_closed and ">16:05 (in ~35 min</span>" in rendered_closed
     assert "background:#2563eb;" in rendered_closed and ">single closure</span>" in rendered_closed
     assert ">~9 min closure (till 16:14)</span>" in rendered_closed
+
+
+def test_closing_train_tracker_links() -> None:
+    from datetime import datetime, timedelta
+    from unittest.mock import MagicMock, patch
+    from backend.config import IST
+    from backend.data_loader import get_primary_crossing
+    from backend.models import (
+        ClosureWindow,
+        ConfidenceLevel,
+        CrossingState,
+        CrossingStatusResponse,
+        Direction,
+        MergedClosureBlock,
+    )
+    import frontend.app as app_mod
+
+    assert app_mod._build_whereismytrain_url("64560") == "https://whereismytrain.org.in/status/64560"
+    assert app_mod._build_whereismytrain_url(" 64560 ") == "https://whereismytrain.org.in/status/64560"
+    assert app_mod._build_whereismytrain_url("   ") == ""
+
+    now = datetime(2026, 12, 18, 9, 0, tzinfo=IST)
+    crossing = get_primary_crossing()
+
+    def _win(train_no: str, name: str, offset_min: int) -> ClosureWindow:
+        eta = now + timedelta(minutes=offset_min)
+        return ClosureWindow(
+            train_no=train_no,
+            train_name=name,
+            category="MEMU",
+            direction=Direction.NORTH,
+            halts_at_mdnr=True,
+            delay_min=0,
+            eta_crossing=eta,
+            close_start=eta - timedelta(minutes=3),
+            close_end=eta + timedelta(minutes=2),
+            tier="TIER_1_FLANKING",
+            confidence=ConfidenceLevel.HIGH,
+        )
+
+    w_active = _win("64560", "Saharanpur - Delhi MEMU", 1)
+    w_next = _win("14682", "Jalandhar - New Delhi Intercity", 25)
+    active_blk = MergedClosureBlock(
+        start=w_active.close_start,
+        end=w_active.close_end,
+        duration_sec=300,
+        train_count=2,
+        trains=[w_active, w_active],
+        is_merged_cluster=True,
+    )
+    next_blk = MergedClosureBlock(
+        start=w_next.close_start,
+        end=w_next.close_end,
+        duration_sec=300,
+        train_count=1,
+        trains=[w_next],
+        is_merged_cluster=False,
+    )
+
+    closed_status = CrossingStatusResponse(
+        crossing=crossing,
+        state=CrossingState.CLOSED,
+        confidence=ConfidenceLevel.HIGH,
+        evaluated_at=now,
+        telemetry_source="Test",
+        active_block=active_blk,
+        next_block=next_blk,
+        upcoming_blocks=[next_blk],
+        summary="Gate likely CLOSED",
+    )
+    label, trains = app_mod._get_closing_trains_for_tracking(closed_status)
+    assert label == "Closing Fatak Now"
+    assert [t.train_no for t in trains] == ["64560"]
+
+    closing_soon_status = CrossingStatusResponse(
+        crossing=crossing,
+        state=CrossingState.CLOSING_SOON,
+        confidence=ConfidenceLevel.HIGH,
+        evaluated_at=now,
+        telemetry_source="Test",
+        next_block=next_blk,
+        upcoming_blocks=[next_blk],
+        summary="Closing soon",
+    )
+    label, trains = app_mod._get_closing_trains_for_tracking(closing_soon_status)
+    assert label == "Closing Soon"
+    assert [t.train_no for t in trains] == ["14682"]
+
+    clear_status = CrossingStatusResponse(
+        crossing=crossing,
+        state=CrossingState.CLEAR_OPEN,
+        confidence=ConfidenceLevel.HIGH,
+        evaluated_at=now,
+        telemetry_source="Test",
+        next_block=next_blk,
+        upcoming_blocks=[next_blk],
+        summary="Clear Open",
+    )
+    label, trains = app_mod._get_closing_trains_for_tracking(clear_status)
+    assert label == "Next Closing Train"
+    assert [t.train_no for t in trains] == ["14682"]
+
+    empty_status = CrossingStatusResponse(
+        crossing=crossing,
+        state=CrossingState.CLEAR_OPEN,
+        confidence=ConfidenceLevel.MEDIUM,
+        evaluated_at=now,
+        telemetry_source="Test",
+        summary="Clear Open",
+    )
+    assert app_mod._get_closing_trains_for_tracking(empty_status) == ("", [])
+
+    # Verify the embedded iframe does NOT open unless clicked, and opens on click.
+    fake_container = MagicMock()
+    fake_container.__enter__ = MagicMock(return_value=fake_container)
+    fake_container.__exit__ = MagicMock(return_value=False)
+
+    with (
+        patch.object(app_mod.st, "container", return_value=fake_container),
+        patch.object(app_mod.st, "markdown"),
+        patch.object(app_mod.st, "button", return_value=False) as mock_btn,
+        patch.object(app_mod, "_show_live_train_tracker_dialog") as mock_dialog,
+    ):
+        app_mod._render_closing_train_tracker_links(closed_status)
+        mock_btn.assert_called_once()
+        assert "64560" in mock_btn.call_args.args[0]
+        mock_dialog.assert_not_called()
+
+    iframe_target = (app_mod.st, "iframe") if hasattr(app_mod.st, "iframe") else (app_mod.components, "iframe")
+    with (
+        patch.object(app_mod.st, "container", return_value=fake_container),
+        patch.object(app_mod.st, "markdown"),
+        patch.object(app_mod.st, "button", return_value=True),
+        patch.object(iframe_target[0], iframe_target[1]) as mock_iframe,
+    ):
+        app_mod._render_closing_train_tracker_links(closed_status)
+        # Note: @st.dialog wraps the function; verify dialog body loads the iframe with the expected URL.
+        app_mod._show_live_train_tracker_dialog.__wrapped__(
+            "64560", "Saharanpur - Delhi MEMU", "https://whereismytrain.org.in/status/64560"
+        )
+        if hasattr(app_mod.st, "iframe"):
+            mock_iframe.assert_called_once_with(
+                "https://whereismytrain.org.in/status/64560", height=540
+            )
+        else:
+            mock_iframe.assert_called_once_with(
+                "https://whereismytrain.org.in/status/64560", height=540, scrolling=True
+            )
