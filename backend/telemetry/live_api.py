@@ -22,8 +22,10 @@ from backend.config import (
     IRCTC_API_BASE_URL,
     IRCTC_API_KEY,
     LIVE_API_DELAY_LAG_MIN,
+    LIVE_EARLY_CHECK_MIN,
     LIVE_FINAL_CHECK_MIN,
     LIVE_FLANKING_CONFIRM_CHECK_MIN,
+    LIVE_LATE_RECOVERY_CHECK_MIN,
     LIVE_MAX_CHECKS_PER_TRAIN,
     LIVE_MUD_TO_FATAK_MIN,
     LIVE_MUZ_TO_FATAK_MIN,
@@ -709,6 +711,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         south_halt_lead_min: int = LIVE_SOUTH_HALT_LEAD_MIN,
         final_check_min: int = LIVE_FINAL_CHECK_MIN,
         flanking_confirm_check_min: int = LIVE_FLANKING_CONFIRM_CHECK_MIN,
+        early_check_min: int = LIVE_EARLY_CHECK_MIN,
+        late_recovery_check_min: int = LIVE_LATE_RECOVERY_CHECK_MIN,
         stability_diff_min: int = LIVE_STABILITY_DIFF_MIN,
         max_checks_per_train: int = LIVE_MAX_CHECKS_PER_TRAIN,
         startup_lookback_min: int = LIVE_STARTUP_LOOKBACK_MIN,
@@ -746,6 +750,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         self.south_halt_lead_min = south_halt_lead_min
         self.final_check_min = final_check_min
         self.flanking_confirm_check_min = max(0, min(self.final_check_min, int(flanking_confirm_check_min)))
+        self.early_check_min = max(0, int(early_check_min))
+        self.late_recovery_check_min = max(0, int(late_recovery_check_min))
         self.stability_diff_min = stability_diff_min
         self.max_checks_per_train = max_checks_per_train
         self.startup_lookback_min = startup_lookback_min
@@ -1071,7 +1077,8 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         post_eta_cutoff = tracker.latest_eta + timedelta(minutes=post_eta_min)
         if tracker.checks_done == 0:
             cold_cutoff = tracker.scheduled_eta + timedelta(minutes=COLD_START_GRACE_MIN)
-            return tracker.scheduled_eta - timedelta(minutes=lead_min) <= now <= cold_cutoff
+            initial_lead = max(lead_min, self.early_check_min)
+            return tracker.scheduled_eta - timedelta(minutes=initial_lead) <= now <= cold_cutoff
 
         if now > post_eta_cutoff:
             tracker.final_check_done = True
@@ -1080,15 +1087,37 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         pre_closure_at = tracker.latest_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
         final_at = tracker.latest_eta - timedelta(minutes=self.final_check_min)
         flanking_at = tracker.latest_eta - timedelta(minutes=self.flanking_confirm_check_min)
+        lead_30_at = tracker.latest_eta - timedelta(minutes=self.early_check_min)
+        lead_45_at = tracker.latest_eta - timedelta(minutes=self.late_recovery_check_min)
         pre_closure_due = (
             tracker.latest_delay_min > 3
             and not tracker.pre_closure_check_done
             and now >= pre_closure_at
         )
+        early_30m_due = (
+            self.early_check_min > lead_min
+            and now < pre_closure_at
+            and now >= lead_30_at
+            and (tracker.last_checked_at is None or tracker.last_checked_at < lead_30_at)
+        )
+        early_45m_due = (
+            self.late_recovery_check_min > self.early_check_min
+            and tracker.latest_delay_min > 20
+            and now < pre_closure_at
+            and now >= lead_45_at
+            and (tracker.last_checked_at is None or tracker.last_checked_at < lead_45_at)
+        )
 
         if tracker.locked_until_final:
             if pre_closure_due:
                 return True
+            if early_45m_due or early_30m_due:
+                elapsed = (
+                    abs((now - tracker.last_checked_at).total_seconds())
+                    if tracker.last_checked_at is not None
+                    else MIN_RECHECK_COOLDOWN_SEC
+                )
+                return elapsed >= MIN_RECHECK_COOLDOWN_SEC
             if not tracker.final_window_check_done:
                 return now >= final_at
             return now >= flanking_at
@@ -1113,12 +1142,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 next_trigger,
                 tracker.earliest_eta - timedelta(minutes=lead_min),
             )
-        if now < next_trigger and not approaching_sched:
+        if now < next_trigger and not approaching_sched and not early_30m_due and not early_45m_due:
             return False
 
         if tracker.last_checked_at is not None:
             elapsed = abs((now - tracker.last_checked_at).total_seconds())
-            if tracker.latest_delay_min > 3 and now < pre_closure_at:
+            if tracker.latest_delay_min > 3 and now < pre_closure_at and not (early_30m_due or early_45m_due):
                 cooldown_sec = LATE_FAR_RECHECK_COOLDOWN_SEC
             else:
                 cooldown_sec = MIN_RECHECK_COOLDOWN_SEC
@@ -1401,7 +1430,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             # Late trains can recover schedule slack; keep checking until T - final_check_min
             tracker.locked_until_final = False
             tracker.final_window_check_done = False
-        elif diff_min < self.stability_diff_min:
+        elif diff_min < self.stability_diff_min and now >= new_eta - timedelta(minutes=self._lead_minutes(run)):
             tracker.locked_until_final = True
             tracker.final_window_check_done = False
 

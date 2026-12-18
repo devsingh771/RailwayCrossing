@@ -60,33 +60,37 @@ def test_southbound_20m_lead_with_final_11m_check_and_stop() -> None:
         return _mock_response({"success": True, "data": {"trainNo": t_no, "delay": {"currentDelayMin": 0}}})
 
     with patch("backend.telemetry.live_api.requests.get", side_effect=_side_effect):
-        # 08:55 -> >20m before 14662 (09:17:30) -> 0 calls for 14662
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 55, tzinfo=IST))
+        # 08:45 -> >30m before 14662 (09:17:30) -> 0 calls for 14662
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 45, tzinfo=IST))
         assert "14662" not in called_trains
 
-        # 08:58 -> within 20m lead for 14662 -> Check 1 fires (delay=0 <= 3m -> locked until T-11m)
+        # 08:55 -> within 30m lead for 14662 -> Check 1 fires (T-30m check, stays unlocked until T-20m)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 55, tzinfo=IST))
+        assert called_trains.count("14662") == 1
+
+        # 08:58 -> within 20m lead for 14662 -> Check 2 fires (delay=0 <= 3m -> locked until T-11m)
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 58, tzinfo=IST))
-        assert called_trains.count("14662") == 1
+        assert called_trains.count("14662") == 2
 
-        # 09:05 -> waiting for T-11m (09:06:30) -> still only 1 call
+        # 09:05 -> waiting for T-11m (09:06:30) -> still 2 calls
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 5, tzinfo=IST))
-        assert called_trains.count("14662") == 1
+        assert called_trains.count("14662") == 2
 
-        # 09:07 -> T-11m final confirmation check fires (Call #2, before T-8m gate close!)
+        # 09:07 -> T-11m final confirmation check fires (Call #3, before T-8m gate close!)
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 7, tzinfo=IST))
-        assert called_trains.count("14662") == 2
-
-        # 09:12 (T - 5.5m, before T-5m flanking window 09:12:30) -> still 2 calls
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 12, tzinfo=IST))
-        assert called_trains.count("14662") == 2
-
-        # 09:15 (within T-5m flanking confirmation window) -> Call #3 fires and locks
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 15, tzinfo=IST))
         assert called_trains.count("14662") == 3
+
+        # 09:12 (T - 5.5m, before T-5m flanking window 09:12:30) -> still 3 calls
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 12, tzinfo=IST))
+        assert called_trains.count("14662") == 3
+
+        # 09:15 (within T-5m flanking confirmation window) -> Call #4 fires and locks
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 15, tzinfo=IST))
+        assert called_trains.count("14662") == 4
 
         # 09:20 -> stopped hitting API for 14662 forever after
         runs, src, age = provider.get_corridor_trains(now=datetime(2026, 12, 3, 9, 20, tzinfo=IST))
-        assert called_trains.count("14662") == 3
+        assert called_trains.count("14662") == 4
 
         # At 09:20 (shortly after 14662 closes ~09:18:40) fatak should be OPENED_RECENTLY
         status = evaluate_crossing_state(get_primary_crossing(), runs, datetime(2026, 12, 3, 9, 20, tzinfo=IST), src, age)
@@ -98,7 +102,7 @@ def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
     Check 1 at 07:28 (+25m) -> rechecks at 07:40 (sched-10m) -> rechecks at 07:53 (updated_ETA - 20m, +26m)
     -> T-11m pre-closure check at 08:03 -> 1 T-5m flanking confirmation check at 08:13 -> stops."""
     provider = LiveApiTelemetryProvider(api_key="test-key-123", api_delay_lag_min=0)
-    delay_by_call = [25, 25, 26, 26]
+    delay_by_call = [25, 25, 25, 26, 26]
     calls_12017: list[datetime] = []
 
     def _side_effect(url: str, **kwargs):
@@ -114,7 +118,7 @@ def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 28, tzinfo=IST))
         assert len(calls_12017) == 1
 
-        # 07:35 -> before scheduled_ETA - 10m (07:37) and before updated_ETA - 20m -> 0 new calls
+        # 07:35 -> before scheduled_ETA - 10m (07:37) and before updated_ETA - 30m (07:42) -> 0 new calls
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 35, tzinfo=IST))
         assert len(calls_12017) == 1
 
@@ -122,29 +126,29 @@ def test_nonstop_20m_lead_delayed_rechecks_at_updated_eta_minus_20m() -> None:
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 40, tzinfo=IST))
         assert len(calls_12017) == 2
 
-        # 07:45 -> already checked past scheduled_ETA - 10m, before updated_ETA - 20m (07:52) -> 0 new calls
+        # 07:45 -> updated_ETA - 30m (07:42) reached -> Call #3 (T-30m extra check) fires
         provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 45, tzinfo=IST))
-        assert len(calls_12017) == 2
-
-        # 07:53 -> updated_ETA - 20m reached -> Call #3 returns +26m
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 53, tzinfo=IST))
         assert len(calls_12017) == 3
 
-        # 08:03 -> T-11m final check fires (Call #4, 08:13:13 - 11m = 08:02:13)
-        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 3, tzinfo=IST))
+        # 07:53 -> updated_ETA - 20m reached -> Call #4 returns +26m
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 7, 53, tzinfo=IST))
         assert len(calls_12017) == 4
 
-        # 08:13 -> within T-5m flanking window -> Call #5 confirmation fires and locks, keeping gate CLOSED right now!
+        # 08:03 -> T-11m final check fires (Call #5, 08:13:13 - 11m = 08:02:13)
+        provider.get_corridor_trains(now=datetime(2026, 12, 3, 8, 3, tzinfo=IST))
+        assert len(calls_12017) == 5
+
+        # 08:13 -> within T-5m flanking window -> Call #6 confirmation fires and locks, keeping gate CLOSED right now!
         t_closed = datetime(2026, 12, 3, 8, 13, tzinfo=IST)
         runs, src, age = provider.get_corridor_trains(now=t_closed)
-        assert len(calls_12017) == 5
+        assert len(calls_12017) == 6
         st_closed = evaluate_crossing_state(get_primary_crossing(), runs, t_closed, src, age)
         assert st_closed.state == CrossingState.CLOSED
 
         # 08:16 -> final_check_done=True -> 0 new calls, gate cleared (~08:14) -> OPENED_RECENTLY
         t_recent = datetime(2026, 12, 3, 8, 16, tzinfo=IST)
         runs_r, src_r, age_r = provider.get_corridor_trains(now=t_recent)
-        assert len(calls_12017) == 5
+        assert len(calls_12017) == 6
         st_recent = evaluate_crossing_state(get_primary_crossing(), runs_r, t_recent, src_r, age_r)
         assert st_recent.state == CrossingState.OPENED_RECENTLY
 
@@ -1551,15 +1555,20 @@ def test_very_late_stale_ntes_waits_for_normal_lead_window() -> None:
         p_stale.get_corridor_trains(now=cur_now, startup_scan=True)
         assert len(stale_calls) == 1
 
-        # 15:31 (29m out > 20m normal lead) -> 0 extra stale API calls
-        cur_now = datetime(2026, 12, 3, 15, 31, tzinfo=IST)
+        # 15:25 (35m out, before T-30m = 15:29:55 and after T-45m already passed at 15:22) -> 0 extra calls
+        cur_now = datetime(2026, 12, 3, 15, 25, tzinfo=IST)
         p_stale.get_corridor_trains(now=cur_now)
         assert len(stale_calls) == 1
+
+        # 15:31 (29m out, past T-30m = 15:29:55) -> T-30m check fires cleanly
+        cur_now = datetime(2026, 12, 3, 15, 31, tzinfo=IST)
+        p_stale.get_corridor_trains(now=cur_now)
+        assert len(stale_calls) == 2
 
         # 15:40 (inside T - 20m normal lead) -> rechecks cleanly
         cur_now = datetime(2026, 12, 3, 15, 40, tzinfo=IST)
         p_stale.get_corridor_trains(now=cur_now)
-        assert len(stale_calls) == 2
+        assert len(stale_calls) == 3
 
 
 def test_reopen_hits_single_closest_train_even_within_18m_startup_cooldown() -> None:
@@ -1712,16 +1721,28 @@ def test_big_delay_stale_ntes_uses_normal_20m_lead_without_heartbeat() -> None:
         provider.get_corridor_trains(now=cur_now, startup_scan=True)
         assert len(calls_18477) == 1
 
-        # 15:20 (44m out) and 15:35 (29m out) -> 0 extra heartbeat/stale calls
-        for hh, mm in ((15, 20), (15, 35)):
-            cur_now = datetime(2026, 12, 3, hh, mm, tzinfo=IST)
-            provider.get_corridor_trains(now=cur_now)
-            assert len(calls_18477) == 1
+        # 15:15 (49m out, before T-45m = 15:18:55) -> 0 extra calls
+        cur_now = datetime(2026, 12, 3, 15, 15, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 1
+
+        # 15:20 (44m out, past T-45m) -> 1 extra late check (>20m delay), then silent at 15:26 before T-30m
+        cur_now = datetime(2026, 12, 3, 15, 20, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 2
+        cur_now = datetime(2026, 12, 3, 15, 26, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 2
+
+        # 15:35 (29m out, past T-30m) -> T-30m check fires cleanly
+        cur_now = datetime(2026, 12, 3, 15, 35, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_18477) == 3
 
         # 15:45 (inside T - 20m normal lead) -> rechecks cleanly
         cur_now = datetime(2026, 12, 3, 15, 45, tzinfo=IST)
         provider.get_corridor_trains(now=cur_now)
-        assert len(calls_18477) == 2
+        assert len(calls_18477) == 4
 
 
 def test_option2_flanking_confirmation_at_t_minus_5m_after_t_minus_11m() -> None:
@@ -2545,3 +2566,55 @@ def test_stale_fallback_and_expired_earliest_eta_stop_5min_api_loops(tmp_path) -
         tr.latest_eta = datetime(2026, 12, 18, 12, 48, tzinfo=IST)
         cur_now = datetime(2026, 12, 18, 10, 26, tzinfo=IST)
         assert provider._should_query_now(tr, 20, cur_now) is False
+
+
+def test_late_train_over_20m_catches_slack_recovery_at_t45m_and_t30m(tmp_path) -> None:
+    """Train +50m late recovering to +30m after sched-10m is caught at latest_eta-45m well before closure."""
+    # 14332 scheduled ETA ~13:31:30. Suppose +50m delay -> latest_eta ~14:21:30 -> T-45m = 13:36:30.
+    # At 13:22 (sched-10m) it still says +50m; by 13:37 (T-45m) it recovered to +30m (ETA 14:01:30, close 13:53:30)!
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "recovery_45_30.json")
+    cur_now = datetime(2026, 12, 3, 13, 2, tzinfo=IST)
+    calls_14332: list[datetime] = []
+    delay_14332 = {"val": 50}
+
+    def _api_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        if t_no == "14332":
+            calls_14332.append(cur_now)
+            d = delay_14332["val"]
+        else:
+            d = 0
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": cur_now.strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": d},
+                },
+            }
+        )
+
+    with patch("backend.telemetry.live_api.requests.get", side_effect=_api_effect):
+        # 13:02 (T-30m of 13:31:30) -> Call #1 sees +50m (latest_eta = 14:21:30)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 1
+
+        # 13:22 (sched-10m) -> Call #2 still sees +50m (latest_eta = 14:21:30)
+        cur_now = datetime(2026, 12, 3, 13, 22, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 2
+
+        # 13:28 -> before T-45m (13:36:30) -> 0 calls
+        cur_now = datetime(2026, 12, 3, 13, 28, tzinfo=IST)
+        provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 2
+
+        # Train speeds up from +50m to +30m (ETA = 14:01:30, gate closes 13:53:30) -> T-45m check at 13:37 catches it!
+        delay_14332["val"] = 30
+        cur_now = datetime(2026, 12, 3, 13, 37, tzinfo=IST)
+        runs, _, _ = provider.get_corridor_trains(now=cur_now)
+        assert len(calls_14332) == 3
+        r_14332 = next(r for r in runs if r.train_no == "14332")
+        assert r_14332.delay_min == 30
+        win = compute_closure_window(r_14332, get_primary_crossing())
+        assert win.eta_crossing == datetime(2026, 12, 3, 14, 1, 30, tzinfo=IST)
