@@ -430,6 +430,15 @@ def test_ui_stale_ntes_warning_rendering() -> None:
     assert _format_eta_range_cell(datetime(2026, 12, 7, 16, 50, tzinfo=IST), 15) == "~16:35–16:50:00"
     assert _format_eta_range_cell(datetime(2026, 12, 7, 16, 50, tzinfo=IST), None) == "16:50:00"
 
+    two_closure_summary = (
+        "Clear Open · Next closure at 16:50 (single closure, ~9 min closure (till 16:59): "
+        "14682 Test Exp (N)) · Second next closure at 17:25 (in ~50 min · single closure, "
+        "~9 min closure (till 17:34): 14332 Second Exp (N))"
+    )
+    rendered_two = _format_summary_html(two_closure_summary)
+    assert "background:#0d9488;" in rendered_two and ">17:25 (in ~50 min</span>" in rendered_two
+    assert "• 14332 Second Exp (N)" in rendered_two
+
     win = ClosureWindow(
         train_no="14682",
         train_name="Test Exp",
@@ -497,6 +506,18 @@ def test_ui_stale_ntes_warning_rendering() -> None:
     assert "background:#0d9488;" in rendered_closed and ">16:05 (in ~35 min</span>" in rendered_closed
     assert "background:#2563eb;" in rendered_closed and ">single closure</span>" in rendered_closed
     assert ">~9 min closure (till 16:14)</span>" in rendered_closed
+
+    import re as _re
+    # Each top-level information segment renders on its own line, and each closure train gets its own line
+    assert len(_re.findall(r'class="fatak-summary-line"', rendered)) == 4
+    assert len(_re.findall(r'class="fatak-summary-line"', rendered_cm)) == 4
+    assert len(_re.findall(r'class="fatak-summary-line"', rendered_closed)) == 4
+    assert len(_re.findall(r'class="fatak-summary-train"', rendered)) == 1
+    assert len(_re.findall(r'class="fatak-summary-train"', rendered_cm)) == 3  # 2 approaching + 1 next closure
+    assert len(_re.findall(r'class="fatak-summary-train"', rendered_closed)) == 2  # 1 active + 1 next closure
+    assert "• 14682 Test Exp (N)" in rendered_cm
+    assert "• 14522 Int (S)" in rendered_cm
+    assert "• 64555 MEMU (N)" in rendered_cm
 
 
 def test_closing_train_tracker_links() -> None:
@@ -645,3 +666,192 @@ def test_closing_train_tracker_links() -> None:
             mock_iframe.assert_called_once_with(
                 "https://whereismytrain.org.in/status/64560", height=540, scrolling=True
             )
+
+
+def test_clear_open_to_closing_soon_refreshes_next_closure_once(tmp_path) -> None:
+    """Transitioning CLEAR_OPEN -> CLOSING_SOON hits the API once for next closure trains and updates ETA."""
+    from datetime import datetime
+    from unittest.mock import MagicMock, patch
+    from backend.models import CrossingState, CrossingStatusResponse
+    from backend.upstash_store import UpstashJsonStore
+    import backend.main as main_mod
+    import frontend.app as app_mod
+
+    orig_persist = main_mod._live_provider.persist_path
+    orig_remote = main_mod._live_provider._remote_store
+    orig_trackers = dict(main_mod._live_provider._trackers)
+    orig_closing_keys = list(main_mod._live_provider._closing_soon_refresh_keys)
+    orig_scan_at = main_mod._live_provider._last_startup_scan_at
+    orig_snapshot = dict(main_mod._LAST_CROSSING_SNAPSHOT)
+
+    main_mod._live_provider.persist_path = tmp_path / "tracker_cache.json"
+    main_mod._live_provider._remote_store = UpstashJsonStore("", "", "")
+    main_mod._live_provider._trackers = {}
+    main_mod._live_provider._closing_soon_refresh_keys = []
+    main_mod._live_provider._last_startup_scan_at = None
+    main_mod._LAST_CROSSING_SNAPSHOT.clear()
+
+    called_trains: list[str] = []
+    delay_by_train = {"14304": 0, "14332": 0}
+
+    def _irctc_side_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        called_trains.append(t_no)
+        delay = delay_by_train.get(t_no, 0)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "success": True,
+            "data": {"trainNumber": t_no, "delay": {"currentDelayMin": delay}},
+        }
+        return resp
+
+    try:
+        with patch("backend.telemetry.live_api.requests.get", side_effect=_irctc_side_effect):
+            # 1. At 12:39 on Thu 2026-12-03, 14304 (~12:50:30 close) is checked in T-20m lead with 0m delay (CLEAR_OPEN).
+            r0 = client.get(
+                "/api/crossings/modinagar-fatak-main/status",
+                params={"sim_time": "2026-12-03T12:39:00+05:30", "mode": "live_api"},
+                headers={"X-IRCTC-API-Key": "test-irctc-key"},
+            )
+            assert r0.status_code == 200
+            assert r0.json()["state"] == "CLEAR_OPEN"
+            assert "14304" in called_trains
+            called_trains.clear()
+
+            # 2. At 12:45:00, still CLEAR_OPEN (closes 12:50:30, 5.5m away) -> 0 new calls.
+            r1 = client.get(
+                "/api/crossings/modinagar-fatak-main/status",
+                params={"sim_time": "2026-12-03T12:45:00+05:30", "mode": "live_api"},
+                headers={"X-IRCTC-API-Key": "test-irctc-key"},
+            )
+            assert r1.status_code == 200
+            b1 = r1.json()
+            assert b1["state"] == "CLEAR_OPEN"
+            initial_next_start = datetime.fromisoformat(b1["next_block"]["start"])
+            initial_second_start = datetime.fromisoformat(b1["upcoming_blocks"][1]["start"])
+            assert "Second next closure at 13:23" in b1["summary"]
+            assert called_trains == []
+
+            # 3. At 12:46:00 (CLEAR_OPEN -> CLOSING_SOON): API is hit once for BOTH 14304 (+15m) & 14332 (+10m)
+            delay_by_train["14304"] = 15
+            delay_by_train["14332"] = 10
+            r2 = client.get(
+                "/api/crossings/modinagar-fatak-main/status",
+                params={"sim_time": "2026-12-03T12:46:00+05:30", "mode": "live_api"},
+                headers={"X-IRCTC-API-Key": "test-irctc-key"},
+            )
+            assert r2.status_code == 200
+            b2 = r2.json()
+            assert called_trains == ["14304", "14332"]
+            assert "closing-soon check" in b2["telemetry_source"]
+            assert b2["state"] == "CLEAR_OPEN"
+            updated_next_start = datetime.fromisoformat(b2["next_block"]["start"])
+            updated_second_start = datetime.fromisoformat(b2["upcoming_blocks"][1]["start"])
+            assert int((updated_next_start - initial_next_start).total_seconds()) == 15 * 60
+            assert int((updated_second_start - initial_second_start).total_seconds()) == 10 * 60
+            called_trains.clear()
+
+            # 4. Repeating at 12:46:20 does not re-hit API.
+            r3 = client.get(
+                "/api/crossings/modinagar-fatak-main/status",
+                params={"sim_time": "2026-12-03T12:46:20+05:30", "mode": "live_api"},
+                headers={"X-IRCTC-API-Key": "test-irctc-key"},
+            )
+            assert r3.status_code == 200
+            assert called_trains == []
+
+        # 5. Frontend helper also triggers once on CLEAR_OPEN -> CLOSING_SOON when backend hasn't already
+        corridor = main_mod.load_corridor()
+        st_clear = CrossingStatusResponse(**b1)
+        st_closing_soon_raw = CrossingStatusResponse(
+            **{
+                **b1,
+                "state": "CLOSING_SOON",
+                "telemetry_source": "irctc.dev direction-aware (0 new calls)",
+            }
+        )
+        st_closing_soon_checked = CrossingStatusResponse(
+            **{
+                **b1,
+                "state": "CLOSING_SOON",
+                "telemetry_source": "irctc.dev closing-soon check -> checked 14304 (1 ok; 1 tracked)",
+            }
+        )
+
+        session_state: dict = {}
+        fetch_calls: list[dict] = []
+
+        def _fake_fetch(**kwargs):
+            fetch_calls.append(kwargs)
+            return corridor, st_closing_soon_checked, [], None, "Direct"
+
+        # Turn 1: CLEAR_OPEN records prior state and next_block start
+        app_mod._maybe_refresh_on_clear_to_closing_soon(
+            session_state=session_state,
+            corridor=corridor,
+            status=st_clear,
+            runs=[],
+            road_traffic=None,
+            runtime_mode="Direct",
+            mode="live_api",
+            use_api=False,
+            sim_time_iso=None,
+            closing_soon_sec=300,
+            merge_gap_sec=90,
+            lookahead_hours=4,
+            fetch_fn=_fake_fetch,
+        )
+        assert fetch_calls == []
+
+        # Turn 2: CLOSING_SOON triggers single fetch for next_block train(s)
+        _, res_status, _, _, _ = app_mod._maybe_refresh_on_clear_to_closing_soon(
+            session_state=session_state,
+            corridor=corridor,
+            status=st_closing_soon_raw,
+            runs=[],
+            road_traffic=None,
+            runtime_mode="Direct",
+            mode="live_api",
+            use_api=False,
+            sim_time_iso=None,
+            closing_soon_sec=300,
+            merge_gap_sec=90,
+            lookahead_hours=4,
+            fetch_fn=_fake_fetch,
+        )
+        assert len(fetch_calls) == 1
+        expected_force = list(
+            dict.fromkeys(
+                [t.train_no for t in st_closing_soon_raw.next_block.trains]
+                + [t.train_no for t in st_closing_soon_raw.upcoming_blocks[1].trains]
+            )
+        )
+        assert fetch_calls[0]["force_train_nos"] == expected_force
+        assert res_status.state == CrossingState.CLOSING_SOON
+
+        # Turn 3: subsequent rerun while still CLOSING_SOON does NOT re-fetch
+        app_mod._maybe_refresh_on_clear_to_closing_soon(
+            session_state=session_state,
+            corridor=corridor,
+            status=st_closing_soon_raw,
+            runs=[],
+            road_traffic=None,
+            runtime_mode="Direct",
+            mode="live_api",
+            use_api=False,
+            sim_time_iso=None,
+            closing_soon_sec=300,
+            merge_gap_sec=90,
+            lookahead_hours=4,
+            fetch_fn=_fake_fetch,
+        )
+        assert len(fetch_calls) == 1
+    finally:
+        main_mod._live_provider.persist_path = orig_persist
+        main_mod._live_provider._remote_store = orig_remote
+        main_mod._live_provider._trackers = orig_trackers
+        main_mod._live_provider._closing_soon_refresh_keys = orig_closing_keys
+        main_mod._live_provider._last_startup_scan_at = orig_scan_at
+        main_mod._LAST_CROSSING_SNAPSHOT.clear()
+        main_mod._LAST_CROSSING_SNAPSHOT.update(orig_snapshot)

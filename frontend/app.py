@@ -164,6 +164,8 @@ def _fetch_from_backend_or_local(
     force_refresh: bool = False,
     force_traffic_refresh: bool = False,
     startup_scan: bool = False,
+    force_train_nos: list[str] | None = None,
+    closing_soon_key: str | None = None,
 ) -> tuple[Corridor, CrossingStatusResponse, list[TrainRun], RoadTrafficStatus | None, str]:
     """Call FastAPI backend when available; otherwise execute engine directly in-process."""
     delay_json = json.dumps(delays) if delays else None
@@ -191,6 +193,10 @@ def _fetch_from_backend_or_local(
                 params["sim_time"] = sim_time_iso
             if delay_json:
                 params["delay_json"] = delay_json
+            if force_train_nos:
+                params["force_train_nos"] = ",".join(force_train_nos)
+            if closing_soon_key:
+                params["closing_soon_key"] = closing_soon_key
 
             dash_resp = requests.get(
                 f"{BACKEND_URL}/api/crossings/modinagar-fatak-main/dashboard",
@@ -230,6 +236,8 @@ def _fetch_from_backend_or_local(
                 api_key=irctc_api_key or None,
                 force_refresh=force_refresh,
                 startup_scan=startup_scan,
+                force_train_nos=force_train_nos,
+                closing_soon_key=closing_soon_key,
             )
             traffic_fut = pool.submit(
                 fetch_fatak_traffic,
@@ -361,10 +369,101 @@ def _badge_span(text: str, bg: str, fg: str = "#ffffff", span_id: str | None = N
     )
 
 
+def _split_top_level_summary_parts(text: str) -> list[str]:
+    """Split summary on ' · ' separators outside parentheses and HTML tags."""
+    parts: list[str] = []
+    buf: list[str] = []
+    paren_depth = 0
+    in_tag = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "<":
+            in_tag = True
+            buf.append(ch)
+            i += 1
+            continue
+        if in_tag:
+            buf.append(ch)
+            if ch == ">":
+                in_tag = False
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0 and text.startswith(" · ", i):
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf.clear()
+            i += 3
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+_TRAIN_ITEM_SPLIT_RE = re.compile(r"(?<=\([NS]\)),\s*")
+
+
+def _format_train_list_lines(header: str, trains_raw: str) -> str:
+    """Render a header followed by each closure train on its own indented line."""
+    items = [t.strip() for t in _TRAIN_ITEM_SPLIT_RE.split(trains_raw) if t.strip()]
+    if not items:
+        return f"{header} {trains_raw}".strip()
+    trains_html = "".join(
+        f'<div class="fatak-summary-train" style="margin-top:3px; padding-left:12px;">• {item}</div>'
+        for item in items
+    )
+    return f"{header}{trains_html}"
+
+
+def _format_summary_line_with_trains(line_html: str) -> str:
+    """Break multi-train closure lists onto separate lines inside a summary row."""
+    if line_html.startswith(("Trains: ", "Approaching: ")):
+        label, rest = line_html.split(": ", 1)
+        return _format_train_list_lines(f"{label}:", rest)
+
+    if line_html.startswith(("Next closure at ", "Second next closure at ")) and ": " in line_html:
+        header, rest = line_html.split(": ", 1)
+        if rest.endswith(")"):
+            rest = rest[:-1]
+            header = f"{header}):"
+        else:
+            header = f"{header}:"
+        return _format_train_list_lines(header, rest)
+
+    if line_html.startswith("Opened recently ") and "Cleared: " in line_html:
+        header, rest = line_html.split("Cleared: ", 1)
+        if rest.endswith(")"):
+            rest = rest[:-1]
+            header = f"{header}Cleared):"
+        else:
+            header = f"{header}Cleared:"
+        return _format_train_list_lines(header, rest)
+
+    return line_html
+
+
 def _format_summary_html(summary: str) -> str:
-    """Escape summary HTML and highlight key status phrases with color-coded badges."""
-    formatted = html.escape(summary)
-    if formatted.startswith("Gate likely CLOSED"):
+    """Escape summary HTML, highlight key status phrases, and put each item on its own line."""
+    escaped = html.escape(summary)
+    is_closed = escaped.startswith("Gate likely CLOSED")
+    is_closing_soon = escaped.startswith("Closing in ")
+
+    if is_closed:
         highlights = (
             (r"\b(\d{2}:\d{2} \(in ~\d+ min)\b", "#0d9488", "#ffffff"),
             (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
@@ -373,16 +472,7 @@ def _format_summary_html(summary: str) -> str:
             (r"(could close [^·]+)", "#ea580c", "#ffffff"),
             (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
         )
-        formatted = re.sub(
-            r"\b(Opens in ~\d+ min)\b",
-            lambda m: _badge_span(m.group(1), "#ffc107", "#111111", span_id="opens-in-live"),
-            formatted,
-        )
-        for pattern, bg, fg in highlights:
-            formatted = re.sub(pattern, lambda m, b=bg, f=fg: _badge_span(m.group(1), b, f), formatted)
-        return formatted
-
-    if formatted.startswith("Closing in "):
+    elif is_closing_soon:
         highlights = (
             (r"\b(\d{2}:\d{2} \(in ~\d+ min)\b", "#0d9488", "#ffffff"),
             (r"\b(at \d{2}:\d{2})(?! \(in ~\d+ min)\b", "#dc3545", "#ffffff"),
@@ -397,15 +487,35 @@ def _format_summary_html(summary: str) -> str:
             (r"(Opened recently \(~\d+ min ago)", "#198754", "#ffffff"),
             (r"(Clear Open at \d{2}:\d{2})", "#198754", "#ffffff"),
             (r"(?<=Next closure at )(\d{2}:\d{2}(?: \(in ~\d+ min)?)", "#dc3545", "#ffffff"),
+            (r"(?<=Second next closure at )(\d{2}:\d{2}(?: \(in ~\d+ min)?)", "#0d9488", "#ffffff"),
             (r"(merged closure \(\d+ trains\))", "#7c3aed", "#ffffff"),
             (r"(single closure)", "#2563eb", "#ffffff"),
             (r"(~\d+ min closure \(till \d{2}:\d{2}\))", "#ffc107", "#111111"),
             (r"(could close [^·]+)", "#ea580c", "#ffffff"),
             (r"(⚠️ NTES .*)$", "#d97706", "#ffffff"),
         )
-    for pattern, bg, fg in highlights:
-        formatted = re.sub(pattern, lambda m, b=bg, f=fg: _badge_span(m.group(1), b, f), formatted)
-    return formatted
+
+    parts = _split_top_level_summary_parts(escaped) or [escaped]
+    rendered_lines: list[str] = []
+    for idx, part in enumerate(parts):
+        line_html = part
+        if is_closed:
+            line_html = re.sub(
+                r"\b(Opens in ~\d+ min)\b",
+                lambda m: _badge_span(m.group(1), "#ffc107", "#111111", span_id="opens-in-live"),
+                line_html,
+            )
+        for pattern, bg, fg in highlights:
+            line_html = re.sub(
+                pattern,
+                lambda m, b=bg, f=fg: _badge_span(m.group(1), b, f),
+                line_html,
+            )
+        line_html = _format_summary_line_with_trains(line_html)
+        rendered_lines.append(
+            f'<div class="fatak-summary-line" style="margin-top:{0 if idx == 0 else 5}px;">{line_html}</div>'
+        )
+    return "".join(rendered_lines)
 
 
 def _build_whereismytrain_url(train_no: str) -> str:
@@ -653,8 +763,9 @@ def _next_live_poll_dt(
     poll_interval_sec: int = LIVE_APPROACH_POLL_INTERVAL_SEC,
     approach_window_min: int = LIVE_APPROACH_WATCH_WINDOW_MIN,
     delayed_window_min: int = LIVE_DELAYED_WATCH_WINDOW_MIN,
+    runs: list[TrainRun] | None = None,
 ) -> datetime | None:
-    """Return next periodic wake-up timestamp for live API lead-window checks (T-20m/18m/11m/5m)."""
+    """Return next periodic wake-up timestamp for live API lead-window checks and 30m unstarted webpage checks."""
     if "not set" in status.telemetry_source:
         return None
 
@@ -674,6 +785,29 @@ def _next_live_poll_dt(
             if earliest_watch_start is None or watch_start < earliest_watch_start:
                 earliest_watch_start = watch_start
 
+    if runs:
+        for r in runs:
+            if getattr(r, "suppress_closure", False):
+                last_web = getattr(r, "last_web_checked_at", None) or getattr(r, "last_checked_at", None)
+                next_web = (last_web + timedelta(minutes=30)) if last_web is not None else (now + timedelta(seconds=poll_interval_sec))
+                if next_web <= now:
+                    next_web = now + timedelta(seconds=poll_interval_sec)
+                if earliest_watch_start is None or next_web < earliest_watch_start:
+                    earliest_watch_start = next_web
+            elif (
+                getattr(r, "ntes_last_updated", None) is not None
+                and not getattr(r, "stale_web_exhausted", False)
+            ):
+                ntes_age_min = (now - r.ntes_last_updated).total_seconds() / 60.0
+                if ntes_age_min > 17 and getattr(r, "corridor_status", "") != "CLEARED":
+                    last_web = getattr(r, "last_web_checked_at", None) or getattr(r, "last_checked_at", None)
+                    if last_web is not None:
+                        next_web = last_web + timedelta(minutes=10)
+                        if next_web <= now:
+                            next_web = now + timedelta(seconds=poll_interval_sec)
+                        if earliest_watch_start is None or next_web < earliest_watch_start:
+                            earliest_watch_start = next_web
+
     return earliest_watch_start
 
 
@@ -681,13 +815,14 @@ def _next_watcher_wake_dt(
     status: CrossingStatusResponse,
     closing_soon_window_sec: int = CLOSING_SOON_WINDOW_SEC,
     poll_interval_sec: int = LIVE_APPROACH_POLL_INTERVAL_SEC,
+    runs: list[TrainRun] | None = None,
 ) -> datetime | None:
-    """Wake at the earliest of next crossing state change or next approaching-train live poll."""
+    """Wake at the earliest of next crossing state change, approaching-train poll, or 30m unstarted web check."""
     candidates = [
         dt
         for dt in (
             _next_state_transition_dt(status, closing_soon_window_sec=closing_soon_window_sec),
-            _next_live_poll_dt(status, poll_interval_sec=poll_interval_sec),
+            _next_live_poll_dt(status, poll_interval_sec=poll_interval_sec, runs=runs),
         )
         if dt is not None
     ]
@@ -941,6 +1076,71 @@ def _pick_banner_freshness(
     return ""
 
 
+def _maybe_refresh_on_clear_to_closing_soon(
+    *,
+    session_state: dict,
+    corridor: Corridor,
+    status: CrossingStatusResponse,
+    runs: list[TrainRun],
+    road_traffic: RoadTrafficStatus | None,
+    runtime_mode: str,
+    mode: str,
+    use_api: bool,
+    sim_time_iso: str | None,
+    closing_soon_sec: int,
+    merge_gap_sec: int,
+    lookahead_hours: int,
+    fetch_fn=_fetch_from_backend_or_local,
+) -> tuple[Corridor, CrossingStatusResponse, list[TrainRun], RoadTrafficStatus | None, str]:
+    """Hit the API once after CLEAR_OPEN -> CLOSING_SOON to refresh next-closure train ETAs."""
+    if mode != "live_api":
+        session_state.pop("last_crossing_state", None)
+        session_state.pop("last_next_block_start_iso", None)
+        return corridor, status, runs, road_traffic, runtime_mode
+
+    prev_state = session_state.get("last_crossing_state")
+    prev_next_start_iso = session_state.get("last_next_block_start_iso")
+
+    if (
+        prev_state == CrossingState.CLEAR_OPEN.value
+        and status.state == CrossingState.CLOSING_SOON
+        and "not set" not in status.telemetry_source
+        and "closing-soon check" not in status.telemetry_source
+        and status.next_block is not None
+        and status.next_block.trains
+    ):
+        anchor = prev_next_start_iso or status.next_block.start.isoformat()
+        closing_soon_key = f"closing_soon:{status.crossing.id}:{anchor}"
+        if anchor and session_state.get("last_closing_soon_refresh_key") != closing_soon_key:
+            session_state["last_closing_soon_refresh_key"] = closing_soon_key
+            target_trains = list(status.next_block.trains)
+            if len(status.upcoming_blocks) > 1:
+                target_trains.extend(status.upcoming_blocks[1].trains)
+            next_train_nos = list(dict.fromkeys(tr.train_no for tr in target_trains if tr.train_no))
+            if next_train_nos:
+                corridor, status, runs, road_traffic, runtime_mode = fetch_fn(
+                    sim_time_iso=sim_time_iso,
+                    delays={},
+                    ignore_day_filter=False,
+                    closing_soon_sec=closing_soon_sec,
+                    merge_gap_sec=merge_gap_sec,
+                    lookahead_hours=lookahead_hours,
+                    mode=mode,
+                    use_api=use_api,
+                    force_refresh=False,
+                    force_traffic_refresh=False,
+                    startup_scan=False,
+                    force_train_nos=next_train_nos,
+                    closing_soon_key=closing_soon_key,
+                )
+
+    session_state["last_crossing_state"] = status.state.value
+    session_state["last_next_block_start_iso"] = (
+        status.next_block.start.isoformat() if status.next_block else None
+    )
+    return corridor, status, runs, road_traffic, runtime_mode
+
+
 def _default_use_api() -> bool:
     """Default to FastAPI when BACKEND_URL is set or local uvicorn is reachable."""
     if RAW_BACKEND_URL:
@@ -1108,6 +1308,20 @@ def main() -> None:
         force_traffic_refresh=force_traffic_refresh,
         startup_scan=startup_scan,
     )
+    corridor, status, runs, road_traffic, runtime_mode = _maybe_refresh_on_clear_to_closing_soon(
+        session_state=st.session_state,
+        corridor=corridor,
+        status=status,
+        runs=runs,
+        road_traffic=road_traffic,
+        runtime_mode=runtime_mode,
+        mode=mode,
+        use_api=use_api,
+        sim_time_iso=sim_time_iso,
+        closing_soon_sec=CLOSING_SOON_WINDOW_SEC,
+        merge_gap_sec=MERGE_GAP_SEC,
+        lookahead_hours=LOOKAHEAD_HOURS,
+    )
     if (
         initial_open
         and status.state != CrossingState.UNKNOWN
@@ -1267,7 +1481,7 @@ def main() -> None:
     )
 
     if clock_mode == "Current IST Time":
-        next_wake = _next_watcher_wake_dt(status, CLOSING_SOON_WINDOW_SEC)
+        next_wake = _next_watcher_wake_dt(status, CLOSING_SOON_WINDOW_SEC, runs=runs)
         st.session_state["watch_until_iso"] = next_wake.isoformat() if next_wake else None
         _state_transition_watcher()
     else:

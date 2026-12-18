@@ -60,6 +60,8 @@ def compute_closure_window(
     now: datetime | None = None,
 ) -> ClosureWindow | None:
     """Compute crossing ETA and [close_start, close_end] interval for a single train run."""
+    if train.suppress_closure:
+        return None
     clearance_sec = CLEARANCE_SEC_BY_CATEGORY.get(train.category, DEFAULT_CLEARANCE_SEC)
     t_pre = timedelta(seconds=crossing.t_pre_sec)
     t_post = timedelta(seconds=clearance_sec + crossing.t_post_sec)

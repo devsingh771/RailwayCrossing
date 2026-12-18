@@ -33,16 +33,17 @@ def merge_closure_windows(
 
     blocks: list[MergedClosureBlock] = []
     for grp in groups:
-        start = min(w.close_start for w in grp)
-        end = max(w.close_end for w in grp)
+        ordered_grp = sorted(grp, key=lambda w: (w.eta_crossing, w.close_start, w.close_end))
+        start = min(w.close_start for w in ordered_grp)
+        end = max(w.close_end for w in ordered_grp)
         blocks.append(
             MergedClosureBlock(
                 start=start,
                 end=end,
                 duration_sec=int((end - start).total_seconds()),
-                train_count=len(grp),
-                trains=grp,
-                is_merged_cluster=len(grp) > 1,
+                train_count=len(ordered_grp),
+                trains=ordered_grp,
+                is_merged_cluster=len(ordered_grp) > 1,
             )
         )
     return blocks

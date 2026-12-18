@@ -26,6 +26,25 @@ from backend.models import (
 )
 
 
+def _order_block_trains_by_closest_eta(
+    block: MergedClosureBlock,
+    now: datetime,
+) -> MergedClosureBlock:
+    """Return a copy of `block` with trains ordered by closest upcoming ETA to `now` first."""
+    cutoff = now - timedelta(seconds=30)
+    ordered = sorted(
+        block.trains,
+        key=lambda t: (
+            0 if t.eta_crossing >= cutoff else 1,
+            abs((t.eta_crossing - now).total_seconds()),
+            t.eta_crossing,
+        ),
+    )
+    if ordered == block.trains:
+        return block
+    return block.model_copy(update={"trains": ordered})
+
+
 def _format_train_list(block: MergedClosureBlock) -> str:
     return ", ".join(f"{t.train_no} {t.train_name} ({t.direction.value[0]})" for t in block.trains)
 
@@ -42,13 +61,14 @@ def _format_next_closure_note(
     now: datetime,
     *,
     include_remaining_min: bool = False,
+    label: str = "Next closure",
 ) -> str:
     prefix = ""
     if include_remaining_min:
         mins_to_next = _ceil_min(int((next_block.start - now).total_seconds()))
         prefix = f"in ~{mins_to_next} min · "
     return (
-        f"Next closure at {next_block.start.strftime('%H:%M')} "
+        f"{label} at {next_block.start.strftime('%H:%M')} "
         f"({prefix}{_format_closure_type_and_duration(next_block)}: "
         f"{_format_train_list(next_block)})"
     )
@@ -151,8 +171,13 @@ def evaluate_crossing_state(
     merged_blocks = merge_closure_windows(windows, merge_gap_sec=merge_gap_sec)
     is_stale = telemetry_age_sec > STALE_FEED_SEC
 
-    active_block = next((b for b in merged_blocks if b.start <= now <= b.end), None)
-    upcoming_blocks = [b for b in merged_blocks if b.start > now]
+    raw_active = next((b for b in merged_blocks if b.start <= now <= b.end), None)
+    active_block = (
+        _order_block_trains_by_closest_eta(raw_active, now) if raw_active is not None else None
+    )
+    upcoming_blocks = [
+        _order_block_trains_by_closest_eta(b, now) for b in merged_blocks if b.start > now
+    ]
     next_block = upcoming_blocks[0] if upcoming_blocks else None
     recent_blocks = [
         b
@@ -274,6 +299,13 @@ def evaluate_crossing_state(
 
     if next_block is not None:
         sec_until_close = max(0, int((next_block.start - now).total_seconds()))
+        following_block = upcoming_blocks[1] if len(upcoming_blocks) > 1 else None
+        following_note = (
+            f" · {_format_next_closure_note(following_block, now, include_remaining_min=True, label='Second next closure')}"
+            f"{_format_early_recovery_warning(following_block, now)}"
+            if following_block is not None
+            else ""
+        )
         return CrossingStatusResponse(
             crossing=crossing,
             state=CrossingState.CLEAR_OPEN,
@@ -288,6 +320,7 @@ def evaluate_crossing_state(
                 f"Clear Open · {_format_next_closure_note(next_block, now)}"
                 f"{_format_early_recovery_warning(next_block, now)}"
                 f"{_format_stale_ntes_warning(next_block, now)}"
+                f"{following_note}"
             ),
         )
 

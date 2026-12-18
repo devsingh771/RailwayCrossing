@@ -110,7 +110,10 @@ class TrainRun(BaseModel):
     api_updated_at: Optional[datetime] = None
     ntes_last_updated: Optional[datetime] = None
     last_checked_at: Optional[datetime] = None
+    last_web_checked_at: Optional[datetime] = None
     current_location_label: Optional[str] = None
+    suppress_closure: bool = False
+    stale_web_exhausted: bool = False
 
 
 class ClosureWindow(BaseModel):
@@ -129,7 +132,10 @@ class ClosureWindow(BaseModel):
     api_updated_at: Optional[datetime] = None
     ntes_last_updated: Optional[datetime] = None
     last_checked_at: Optional[datetime] = None
+    last_web_checked_at: Optional[datetime] = None
     current_location_label: Optional[str] = None
+    suppress_closure: bool = False
+    stale_web_exhausted: bool = False
 
 
 class MergedClosureBlock(BaseModel):

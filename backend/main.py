@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -62,6 +63,16 @@ def _parse_delays(delay_json: Optional[str]) -> dict[str, int]:
         raise HTTPException(status_code=400, detail=f"Invalid delay_json: {exc}") from exc
 
 
+def _parse_train_nos_csv(raw: Optional[str]) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+_LAST_CROSSING_SNAPSHOT_LOCK = threading.Lock()
+_LAST_CROSSING_SNAPSHOT: dict[str, tuple[CrossingState, Optional[datetime]]] = {}
+
+
 def _fetch_runs(
     mode: str,
     now: datetime,
@@ -70,6 +81,8 @@ def _fetch_runs(
     api_key: Optional[str],
     force_refresh: bool = False,
     startup_scan: bool = False,
+    force_train_nos: Optional[list[str]] = None,
+    closing_soon_key: Optional[str] = None,
 ):
     if mode == "live_api":
         return _live_provider.get_corridor_trains(
@@ -79,12 +92,97 @@ def _fetch_runs(
             api_key=api_key,
             force_refresh=force_refresh,
             startup_scan=startup_scan,
+            force_train_nos=force_train_nos,
+            closing_soon_key=closing_soon_key,
         )
     return _simulator_provider.get_corridor_trains(
         now=now,
         delays=delays,
         ignore_day_filter=ignore_day_filter,
     )
+
+
+def _evaluate_with_closing_soon_refresh(
+    *,
+    crossing: Crossing,
+    mode: str,
+    now: datetime,
+    delays: dict[str, int],
+    ignore_day_filter: bool,
+    api_key: Optional[str],
+    closing_soon_window_sec: int,
+    merge_gap_sec: int,
+    lookahead_hours: int,
+    runs: list[TrainRun],
+    source_label: str,
+    age_sec: int,
+    force_refresh: bool,
+    explicit_train_nos: list[str],
+) -> tuple[list[TrainRun], CrossingStatusResponse]:
+    """On CLEAR_OPEN -> CLOSING_SOON transition in live_api mode, refresh next closure trains once."""
+    status = evaluate_crossing_state(
+        crossing=crossing,
+        trains=runs,
+        now=now,
+        telemetry_source=source_label,
+        telemetry_age_sec=age_sec,
+        closing_soon_window_sec=closing_soon_window_sec,
+        merge_gap_sec=merge_gap_sec,
+        lookahead_hours=lookahead_hours,
+    )
+
+    with _LAST_CROSSING_SNAPSHOT_LOCK:
+        prev = _LAST_CROSSING_SNAPSHOT.get(crossing.id)
+
+    if (
+        mode == "live_api"
+        and not force_refresh
+        and not explicit_train_nos
+        and "not set" not in source_label
+        and prev is not None
+    ):
+        prev_state, prev_next_start = prev
+        if (
+            prev_state == CrossingState.CLEAR_OPEN
+            and status.state == CrossingState.CLOSING_SOON
+            and prev_next_start is not None
+            and status.next_block is not None
+            and status.next_block.trains
+            and prev_next_start - timedelta(seconds=closing_soon_window_sec + 10)
+            <= now
+            <= prev_next_start + timedelta(seconds=10)
+        ):
+            target_trains = list(status.next_block.trains)
+            if len(status.upcoming_blocks) > 1:
+                target_trains.extend(status.upcoming_blocks[1].trains)
+            next_train_nos = list(dict.fromkeys(tr.train_no for tr in target_trains if tr.train_no))
+            closing_soon_key = f"closing_soon:{crossing.id}:{prev_next_start.isoformat()}"
+            runs, source_label, age_sec = _fetch_runs(
+                mode,
+                now,
+                delays,
+                ignore_day_filter,
+                api_key,
+                force_train_nos=next_train_nos,
+                closing_soon_key=closing_soon_key,
+            )
+            status = evaluate_crossing_state(
+                crossing=crossing,
+                trains=runs,
+                now=now,
+                telemetry_source=source_label,
+                telemetry_age_sec=age_sec,
+                closing_soon_window_sec=closing_soon_window_sec,
+                merge_gap_sec=merge_gap_sec,
+                lookahead_hours=lookahead_hours,
+            )
+
+    with _LAST_CROSSING_SNAPSHOT_LOCK:
+        _LAST_CROSSING_SNAPSHOT[crossing.id] = (
+            status.state,
+            status.next_block.start if status.next_block else None,
+        )
+    return runs, status
 
 
 @app.get("/health")
@@ -176,12 +274,15 @@ def get_crossing_status(
     mode: str = Query(default=TELEMETRY_MODE, pattern="^(simulator|live_api)$"),
     force_refresh: bool = Query(default=False),
     startup_scan: bool = Query(default=False),
+    force_train_nos: Optional[str] = Query(default=None),
+    closing_soon_key: Optional[str] = Query(default=None),
     x_irctc_api_key: Optional[str] = Header(default=None),
 ) -> CrossingStatusResponse:
     crossing = _resolve_crossing(crossing_id)
 
     now = _resolve_now(sim_time)
     delays = _parse_delays(delay_json)
+    explicit_train_nos = _parse_train_nos_csv(force_train_nos)
     runs, source_label, age_sec = _fetch_runs(
         mode,
         now,
@@ -190,17 +291,26 @@ def get_crossing_status(
         x_irctc_api_key,
         force_refresh=force_refresh,
         startup_scan=startup_scan,
+        force_train_nos=explicit_train_nos or None,
+        closing_soon_key=closing_soon_key,
     )
-    return evaluate_crossing_state(
+    _, status = _evaluate_with_closing_soon_refresh(
         crossing=crossing,
-        trains=runs,
+        mode=mode,
         now=now,
-        telemetry_source=source_label,
-        telemetry_age_sec=age_sec,
+        delays=delays,
+        ignore_day_filter=ignore_day_filter,
+        api_key=x_irctc_api_key,
         closing_soon_window_sec=closing_soon_window_sec,
         merge_gap_sec=merge_gap_sec,
         lookahead_hours=lookahead_hours,
+        runs=runs,
+        source_label=source_label,
+        age_sec=age_sec,
+        force_refresh=force_refresh,
+        explicit_train_nos=explicit_train_nos,
     )
+    return status
 
 
 @app.get("/api/crossings/{crossing_id}/traffic", response_model=RoadTrafficStatus)
@@ -267,6 +377,8 @@ def get_crossing_dashboard(
     force_refresh: bool = Query(default=False),
     force_traffic_refresh: bool = Query(default=False),
     startup_scan: bool = Query(default=False),
+    force_train_nos: Optional[str] = Query(default=None),
+    closing_soon_key: Optional[str] = Query(default=None),
     x_irctc_api_key: Optional[str] = Header(default=None),
     x_google_maps_api_key: Optional[str] = Header(default=None),
     x_tomtom_api_key: Optional[str] = Header(default=None),
@@ -276,6 +388,7 @@ def get_crossing_dashboard(
 
     now = _resolve_now(sim_time)
     delays = _parse_delays(delay_json)
+    explicit_train_nos = _parse_train_nos_csv(force_train_nos)
 
     if mode == "live_api":
         approx_state = _live_provider.peek_crossing_state(
@@ -295,6 +408,8 @@ def get_crossing_dashboard(
                 x_irctc_api_key,
                 force_refresh,
                 startup_scan,
+                explicit_train_nos or None,
+                closing_soon_key,
             )
             traffic_fut = pool.submit(
                 _fetch_road_traffic,
@@ -309,15 +424,21 @@ def get_crossing_dashboard(
             )
             runs, source_label, age_sec = runs_fut.result()
             road_traffic = traffic_fut.result()
-        status = evaluate_crossing_state(
+        runs, status = _evaluate_with_closing_soon_refresh(
             crossing=crossing,
-            trains=runs,
+            mode=mode,
             now=now,
-            telemetry_source=source_label,
-            telemetry_age_sec=age_sec,
+            delays=delays,
+            ignore_day_filter=ignore_day_filter,
+            api_key=x_irctc_api_key,
             closing_soon_window_sec=closing_soon_window_sec,
             merge_gap_sec=merge_gap_sec,
             lookahead_hours=lookahead_hours,
+            runs=runs,
+            source_label=source_label,
+            age_sec=age_sec,
+            force_refresh=force_refresh,
+            explicit_train_nos=explicit_train_nos,
         )
     else:
         runs, source_label, age_sec = _fetch_runs(

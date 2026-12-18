@@ -134,7 +134,15 @@ def test_clear_open_and_closing_soon_round_minutes_consistently() -> None:
     assert st.state == CrossingState.CLEAR_OPEN
     assert st.countdown_sec == 535
     assert "Next closure at 13:23" in st.summary
-    assert "(in ~" not in st.summary
+    next_part = st.summary.split(" · ")[1]
+    assert "(in ~" not in next_part
+    assert len(st.upcoming_blocks) >= 2
+    second_blk = st.upcoming_blocks[1]
+    expected_second_min = (int((second_blk.start - now).total_seconds()) + 59) // 60
+    assert (
+        f"Second next closure at {second_blk.start.strftime('%H:%M')} (in ~{expected_second_min} min"
+        in st.summary
+    )
 
     # In CLOSING_SOON (13:19:35, remaining 3m 55s -> ceil = 4 min), summary matches rounded countdown
     now_soon = datetime(2026, 12, 3, 13, 19, 35, tzinfo=IST)
@@ -183,6 +191,15 @@ def test_next_closure_summary_shows_single_vs_merged_and_duration() -> None:
     assert "merged closure (2 trains)" in st_merged.summary
     assert "min closure" in st_merged.summary
     assert f"till {st_merged.next_block.end.strftime('%H:%M')}" in st_merged.summary
+
+    # 2b. CLEAR_OPEN with two separated blocks also shows Second next closure
+    t_second = _make_train("64556", "MEMU", Direction.SOUTH, "14:55")
+    st_clear_two = evaluate_crossing_state(crossing, [t_single, t_second], now, "simulator", 0)
+    assert st_clear_two.state == CrossingState.CLEAR_OPEN
+    second_blk = st_clear_two.upcoming_blocks[1]
+    expected_second_hm = second_blk.start.strftime("%H:%M")
+    expected_second_min = (int((second_blk.start - now).total_seconds()) + 59) // 60
+    assert f"Second next closure at {expected_second_hm} (in ~{expected_second_min} min" in st_clear_two.summary
 
     # 3. CLOSING_SOON also mentions closure type, duration, reopen time, and following closure if present
     now_soon = datetime(2026, 12, 3, 14, 11, tzinfo=IST)
@@ -277,3 +294,49 @@ def test_stale_ntes_downgrades_confidence_and_flags_summary() -> None:
     st_recovery = evaluate_crossing_state(crossing, [t_late_stale], now, "irctc.dev", 0)
     assert st_recovery.state == CrossingState.CLEAR_OPEN
     assert "could close from ~14:10 if late train recovers slack" in st_recovery.summary
+
+
+def test_merged_closure_trains_ordered_by_closest_eta() -> None:
+    """Multiple trains in a merged closure are ordered by closest upcoming ETA first."""
+    from backend.models import TrainRun
+
+    crossing = get_primary_crossing()
+
+    def _run(train_no: str, name: str, eta: datetime) -> TrainRun:
+        return TrainRun(
+            train_no=train_no,
+            name=name,
+            category="EXPRESS",
+            direction=Direction.SOUTH,
+            halts_at_mdnr=True,
+            delay_min=0,
+            eta_crossing_override=eta,
+            station_times={"MDNR": {"arr": eta, "dep": eta + timedelta(minutes=1)}},
+            corridor_status="UPCOMING",
+            has_live_anchor=True,
+        )
+
+    t_first = datetime(2026, 12, 18, 10, 14, tzinfo=IST)
+    t_second = datetime(2026, 12, 18, 10, 22, tzinfo=IST)
+    t_third = datetime(2026, 12, 18, 10, 28, tzinfo=IST)
+    # Pass out of order to confirm sorting by closest ETA
+    runs = [
+        _run("12056", "Jan Shatabdi", t_third),
+        _run("64555", "MEMU", t_first),
+        _run("18478", "Utkal Exp", t_second),
+    ]
+
+    # Before the cluster starts (09:51): closest upcoming ETA first -> 64555, 18478, 12056
+    now_before = datetime(2026, 12, 18, 9, 51, tzinfo=IST)
+    st_before = evaluate_crossing_state(crossing, runs, now_before, "irctc.dev", 0)
+    assert st_before.next_block is not None
+    assert [t.train_no for t in st_before.next_block.trains] == ["64555", "18478", "12056"]
+    assert st_before.summary.index("64555") < st_before.summary.index("18478") < st_before.summary.index("12056")
+
+    # Mid-closure (10:18, after 64555 at 10:14 already crossed): closest upcoming ETA 18478 (10:22) comes first
+    now_mid = datetime(2026, 12, 18, 10, 18, tzinfo=IST)
+    st_mid = evaluate_crossing_state(crossing, runs, now_mid, "irctc.dev", 0)
+    assert st_mid.state == CrossingState.CLOSED
+    assert st_mid.active_block is not None
+    assert [t.train_no for t in st_mid.active_block.trains] == ["18478", "12056", "64555"]
+    assert st_mid.summary.index("18478") < st_mid.summary.index("12056") < st_mid.summary.index("64555")
