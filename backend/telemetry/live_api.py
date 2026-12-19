@@ -63,6 +63,7 @@ from backend.telemetry.simulator import _estimate_position, build_corridor_runs
 from backend.telemetry.whereismytrain_web import (
     WebEtaResult,
     fetch_whereismytrain_eta,
+    is_web_crosscheck_eligible,
 )
 from backend.upstash_store import UpstashJsonStore
 
@@ -948,9 +949,9 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             return True
         return cls._is_old_yesterday_ntes(tracker.ntes_last_updated, now)
 
-    def _should_query_web_unstarted(self, tracker: _TrainTrackerState, now: datetime) -> bool:
+    def _should_query_web_unstarted(self, run: TrainRun, tracker: _TrainTrackerState, now: datetime) -> bool:
         """Check unstarted/yesterday trains via webpage every 30m up to 10 times with 0 API calls."""
-        if not self.enable_web_crosscheck:
+        if not self.enable_web_crosscheck or not is_web_crosscheck_eligible(run, now):
             return False
         if tracker.excluded or tracker.no_live_data or tracker.final_check_done:
             return False
@@ -1008,9 +1009,9 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             tracker.final_check_done = True
         return False
 
-    def _should_query_web_stale(self, tracker: _TrainTrackerState, now: datetime) -> bool:
+    def _should_query_web_stale(self, run: TrainRun, tracker: _TrainTrackerState, now: datetime) -> bool:
         """Check started stale-NTES trains via webpage every 10m (0 API calls) up to 10 tries."""
-        if not self.enable_web_crosscheck:
+        if not self.enable_web_crosscheck or not is_web_crosscheck_eligible(run, now):
             return False
         if (
             (tracker.checks_done == 0 and not tracker.web_eta_verified)
@@ -1093,12 +1094,13 @@ class LiveApiTelemetryProvider(TelemetryProvider):
 
     def _should_query_web_early(
         self,
+        run: TrainRun,
         tracker: _TrainTrackerState,
         lead_min: int,
         now: datetime,
     ) -> bool:
         """Run T-45m / T-30m checks via webpage only (0 API calls) before T-18m / T-20m."""
-        if not self.enable_web_crosscheck:
+        if not self.enable_web_crosscheck or not is_web_crosscheck_eligible(run, now):
             return False
         if tracker.excluded or tracker.no_live_data or tracker.final_check_done or tracker.passed_anchor:
             return False
@@ -1809,11 +1811,17 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 if scoped_id in already_queued:
                     continue
                 if (
-                    self._should_query_web_unstarted(tracker, now)
-                    or self._should_query_web_stale(tracker, now)
-                    or self._should_query_web_early(tracker, self._lead_minutes(run), now)
+                    self._should_query_web_unstarted(run, tracker, now)
+                    or self._should_query_web_stale(run, tracker, now)
+                    or self._should_query_web_early(run, tracker, self._lead_minutes(run), now)
                 ):
                     web_only_to_fetch.append((run, tracker, scoped_id))
+
+            web_eligible_to_fetch = [
+                (run, tracker, sid)
+                for run, tracker, sid in to_fetch
+                if self.enable_web_crosscheck and is_web_crosscheck_eligible(run, now)
+            ]
 
         attempted = len(to_fetch)
         attempted_web = len(web_only_to_fetch)
@@ -1826,7 +1834,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         applied_outcomes: dict[str, str] = {}
         web_results_by_sid: dict[str, WebEtaResult | None] = {}
 
-        if attempted == 1 and attempted_web == 0 and not self.enable_web_crosscheck:
+        if attempted == 1 and attempted_web == 0 and not web_eligible_to_fetch:
             run, tracker, sid = to_fetch[0]
             outcome, payload, err = self._fetch_train_payload(run.train_no, resolved_key, run.origin_date)
             fetched_results.append((run, tracker, sid, outcome, payload, err))
@@ -1838,8 +1846,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 elif res == "no_live_data":
                     no_data_trains.append(run.train_no)
         elif attempted >= 1 or attempted_web >= 1:
-            web_calls_for_api = attempted if self.enable_web_crosscheck else 0
-            total_workers = min(8, attempted + web_calls_for_api + attempted_web)
+            total_workers = min(8, attempted + len(web_eligible_to_fetch) + attempted_web)
             with ThreadPoolExecutor(max_workers=max(1, total_workers)) as pool:
                 api_fut_map = {
                     pool.submit(self._fetch_train_payload, run.train_no, resolved_key, run.origin_date): (
@@ -1849,22 +1856,18 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     )
                     for run, tracker, sid in to_fetch
                 }
-                simultaneous_web_futs = (
-                    {
-                        sid: pool.submit(
-                            fetch_whereismytrain_eta,
-                            run,
-                            tracker.scheduled_eta,
-                            now,
-                            timeout_sec=self.web_timeout_sec,
-                            nonstop_mud_to_fatak_min=self.nonstop_mud_to_fatak_min,
-                            nonstop_muz_to_fatak_min=self.nonstop_muz_to_fatak_min,
-                        )
-                        for run, tracker, sid in to_fetch
-                    }
-                    if self.enable_web_crosscheck
-                    else {}
-                )
+                simultaneous_web_futs = {
+                    sid: pool.submit(
+                        fetch_whereismytrain_eta,
+                        run,
+                        tracker.scheduled_eta,
+                        now,
+                        timeout_sec=self.web_timeout_sec,
+                        nonstop_mud_to_fatak_min=self.nonstop_mud_to_fatak_min,
+                        nonstop_muz_to_fatak_min=self.nonstop_muz_to_fatak_min,
+                    )
+                    for run, tracker, sid in web_eligible_to_fetch
+                }
                 web_only_futs = [
                     (
                         run,
@@ -1907,7 +1910,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             for run, tracker, sid, _, _, _ in fetched_results:
                 if applied_outcomes.get(sid) != "ok":
                     continue
-                if sid not in web_results_by_sid:
+                if sid not in web_results_by_sid or not is_web_crosscheck_eligible(run, now):
                     continue
                 web_res = web_results_by_sid[sid]
                 if self._should_suppress_closure(tracker, now):
