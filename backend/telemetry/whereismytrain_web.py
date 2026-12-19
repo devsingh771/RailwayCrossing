@@ -334,6 +334,20 @@ def _is_wimt_page_fresh(html_text: str, now: datetime, max_age_min: int = 60) ->
     return (now - latest).total_seconds() <= max_age_min * 60
 
 
+def is_web_crosscheck_eligible(run: TrainRun, now: datetime) -> bool:
+    """Allow webpage ETA scraping only for Day-1 runs originating and running today."""
+    if getattr(run, "journey_day", 1) != 1:
+        return False
+    today_iso = now.date().isoformat()
+    origin_date = getattr(run, "origin_date", None)
+    if origin_date and origin_date != today_iso:
+        return False
+    service_date = getattr(run, "service_date", None)
+    if service_date and service_date != today_iso:
+        return False
+    return True
+
+
 def fetch_whereismytrain_eta(
     run: TrainRun,
     scheduled_eta: datetime,
@@ -344,6 +358,8 @@ def fetch_whereismytrain_eta(
     nonstop_muz_to_fatak_min: int = LIVE_NONSTOP_MUZ_TO_FATAK_MIN,
 ) -> WebEtaResult | None:
     """Fetch whereismytrain.org.in status page for `run` and compute its Modinagar crossing ETA."""
+    if not is_web_crosscheck_eligible(run, now):
+        return None
     if _http_get is _REAL_HTTP_GET:
         if "PYTEST_CURRENT_TEST" in os.environ:
             return None

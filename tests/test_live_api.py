@@ -2170,27 +2170,27 @@ def test_stale_train_simultaneous_web_crosscheck_uses_webpage_eta(tmp_path) -> N
 
 
 def test_stale_train_10min_webpage_polling_stops_on_ntes_refresh_or_10_tries(tmp_path) -> None:
-    """Stale trains re-check whereismytrain.org.in every 10m (0 extra API calls) until NTES refreshes or >10 tries."""
+    """Day-1 stale trains re-check whereismytrain.org.in every 10m (0 extra API calls) until NTES refreshes or >10 tries."""
     crossing = get_primary_crossing()
 
-    # 1. Started stale train 14309 (~10:48:55 sched) checked at 10:00 (way before T-20m) polls webpage every 10m up to 10 tries
+    # 1. Started Day-1 stale train 20411 (~10:39:38 sched) checked at 08:00 (way before T-20m) polls webpage every 10m up to 10 tries
     provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "stale_10m.json")
-    api_calls_14309: list[datetime] = []
-    web_calls_14309: list[datetime] = []
+    api_calls_20411: list[datetime] = []
+    web_calls_20411: list[datetime] = []
     cur_now = datetime(2026, 12, 18, 8, 0, tzinfo=IST)
     ntes_mode = {"stale": True}
     web_mtc_time = {"val": "01:18 PM"}  # far out (13:00 ETA) so T-20m doesn't trigger during 10m loop
 
     def _api_effect(url: str, **kwargs):
         t_no = url.rsplit("/", 1)[-1]
-        if t_no == "14309":
-            api_calls_14309.append(cur_now)
+        if t_no == "20411":
+            api_calls_20411.append(cur_now)
             upd = "18 Dec 2026 07:30" if ntes_mode["stale"] else cur_now.strftime("%d %b %Y %H:%M")
             return _mock_response(
                 {
                     "success": True,
                     "data": {
-                        "trainNumber": "14309",
+                        "trainNumber": "20411",
                         "currentLocation": "New Delhi",
                         "locationStatus": "departed from",
                         "lastUpdated": upd,
@@ -2203,8 +2203,8 @@ def test_stale_train_10min_webpage_polling_stops_on_ntes_refresh_or_10_tries(tmp
         )
 
     def _web_effect(url: str, **kwargs):
-        if "14309" in url:
-            web_calls_14309.append(cur_now)
+        if "20411" in url:
+            web_calls_20411.append(cur_now)
         return MagicMock(
             status_code=200,
             text=_build_wimt_card_html("Meerut City Jn (MTC)", arr_exp=web_mtc_time["val"]),
@@ -2216,37 +2216,37 @@ def test_stale_train_10min_webpage_polling_stops_on_ntes_refresh_or_10_tries(tmp
     ):
         # Try #1 (simultaneous with initial API check at 08:00, well before sched-10m & T-20m)
         cur_now = datetime(2026, 12, 18, 8, 0, tzinfo=IST)
-        runs1, _, _ = provider.get_corridor_trains(now=cur_now, force_train_nos=["14309"])
-        assert len(api_calls_14309) == 1
-        assert len(web_calls_14309) == 1
-        r1 = next(r for r in runs1 if r.train_no == "14309")
+        runs1, _, _ = provider.get_corridor_trains(now=cur_now, force_train_nos=["20411"])
+        assert len(api_calls_20411) == 1
+        assert len(web_calls_20411) == 1
+        r1 = next(r for r in runs1 if r.train_no == "20411")
         assert compute_closure_window(r1, crossing).eta_crossing == datetime(2026, 12, 18, 13, 0, tzinfo=IST)
 
         # 5 min later (08:05) -> skipped (< 10m interval)
         cur_now = datetime(2026, 12, 18, 8, 5, tzinfo=IST)
         provider.get_corridor_trains(now=cur_now)
-        assert len(web_calls_14309) == 1
+        assert len(web_calls_20411) == 1
 
         # Tries #2..#10 every 10 min (0 extra API calls!)
         web_mtc_time["val"] = "01:28 PM"  # shifted +10m -> ETA 13:10
         for step in range(1, 10):
             cur_now = datetime(2026, 12, 18, 8, 0, tzinfo=IST) + timedelta(minutes=10 * step)
             runs_step, _, _ = provider.get_corridor_trains(now=cur_now)
-            assert len(api_calls_14309) == 1
-            assert len(web_calls_14309) == 1 + step
-            r_step = next(r for r in runs_step if r.train_no == "14309")
+            assert len(api_calls_20411) == 1
+            assert len(web_calls_20411) == 1 + step
+            r_step = next(r for r in runs_step if r.train_no == "20411")
             assert compute_closure_window(r_step, crossing).eta_crossing == datetime(2026, 12, 18, 13, 10, tzinfo=IST)
 
         # Try #11 (10m later at 09:40) -> stops after 10 tries!
         cur_now = datetime(2026, 12, 18, 8, 0, tzinfo=IST) + timedelta(minutes=100)
         provider.get_corridor_trains(now=cur_now)
-        assert len(web_calls_14309) == 10
-        assert len(api_calls_14309) == 1
+        assert len(web_calls_20411) == 10
+        assert len(api_calls_20411) == 1
 
     # 2. If NTES refreshes on an API check, 10m webpage-only polling stops immediately
     p2 = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "stale_refresh_stop.json")
-    api_calls_14309.clear()
-    web_calls_14309.clear()
+    api_calls_20411.clear()
+    web_calls_20411.clear()
     ntes_mode["stale"] = True
 
     with (
@@ -2254,22 +2254,22 @@ def test_stale_train_10min_webpage_polling_stops_on_ntes_refresh_or_10_tries(tmp
         patch("backend.telemetry.whereismytrain_web._http_get", side_effect=_web_effect),
     ):
         cur_now = datetime(2026, 12, 18, 10, 0, tzinfo=IST)
-        p2.get_corridor_trains(now=cur_now, force_train_nos=["14309"])
-        assert len(web_calls_14309) == 1
+        p2.get_corridor_trains(now=cur_now, force_train_nos=["20411"])
+        assert len(web_calls_20411) == 1
 
         # Refresh NTES via API at 10:05 (parallel web fetch may run during this API call,
         # but fresh API response ignores web result and resets stale polling)
         ntes_mode["stale"] = False
         cur_now = datetime(2026, 12, 18, 10, 5, tzinfo=IST)
-        p2.get_corridor_trains(now=cur_now, force_train_nos=["14309"])
-        calls_after_refresh = len(web_calls_14309)
+        p2.get_corridor_trains(now=cur_now, force_train_nos=["20411"])
+        calls_after_refresh = len(web_calls_20411)
 
         # 10m and 15m later (10:15, 10:20): NTES is still fresh (<=17m) -> 0 further webpage calls
         cur_now = datetime(2026, 12, 18, 10, 15, tzinfo=IST)
         p2.get_corridor_trains(now=cur_now)
         cur_now = datetime(2026, 12, 18, 10, 20, tzinfo=IST)
         p2.get_corridor_trains(now=cur_now)
-        assert len(web_calls_14309) == calls_after_refresh
+        assert len(web_calls_20411) == calls_after_refresh
 
 
 def test_stale_web_eta_preserved_on_transient_web_failure(tmp_path) -> None:
@@ -2835,3 +2835,106 @@ def test_fresh_ntes_simultaneous_web_crosscheck_picks_closest_eta_with_api_fallb
         tr = next(v for (k, v) in provider._trackers.items() if k[1].endswith(":14332"))
         assert tr.passed_anchor is True
         assert tr.final_check_done is True
+
+
+def test_day2_and_non_today_trains_never_use_webpage_eta(tmp_path) -> None:
+    """Day-2/Day-3 trains and trains not originating/running today must NEVER call whereismytrain.org.in
+    (even when stale, unstarted, or in T-45m/T-30m windows) and must rely exclusively on API calls."""
+    from backend.models import ConfidenceLevel, CrossingStatusResponse
+    from backend.telemetry.simulator import build_corridor_runs
+    from backend.telemetry.whereismytrain_web import fetch_whereismytrain_eta, is_web_crosscheck_eligible
+    import frontend.app as app_mod
+
+    crossing = get_primary_crossing()
+    provider = LiveApiTelemetryProvider(api_key="test-key", persist_path=tmp_path / "day2_no_web.json")
+    api_calls: list[str] = []
+    web_calls: list[str] = []
+
+    # Friday 2026-12-18 10:20 IST -> 14309 (journey_day=2, origin_date=2026-12-17) and 14662 (journey_day=2)
+    cur_now = datetime(2026, 12, 18, 10, 20, tzinfo=IST)
+
+    def _api_effect(url: str, **kwargs):
+        t_no = url.rsplit("/", 1)[-1]
+        api_calls.append(t_no)
+        if t_no == "14309":
+            return _mock_response(
+                {
+                    "success": True,
+                    "data": {
+                        "trainNumber": "14309",
+                        "lastUpdated": "18 Dec 2026 09:50",  # 30m stale!
+                        "delay": {"currentDelayMin": 20},
+                    },
+                }
+            )
+        return _mock_response(
+            {
+                "success": True,
+                "data": {
+                    "lastUpdated": cur_now.strftime("%d %b %Y %H:%M"),
+                    "delay": {"currentDelayMin": 0},
+                },
+            }
+        )
+
+    def _web_effect(url: str, **kwargs):
+        web_calls.append(url)
+        return MagicMock(
+            status_code=200,
+            text=_build_wimt_card_html("Meerut City Jn (MTC)", arr_exp="10:35 AM"),
+        )
+
+    with (
+        patch("backend.telemetry.live_api.requests.get", side_effect=_api_effect),
+        patch("backend.telemetry.whereismytrain_web._http_get", side_effect=_web_effect),
+    ):
+        # 1. Force check stale Day-2 train 14309 -> API called, webpage NEVER called, uses API ETA (+20m -> ~11:08:55)
+        runs, src, _ = provider.get_corridor_trains(now=cur_now, force_train_nos=["14309"])
+        assert "14309" in api_calls
+        assert not any("14309" in u for u in web_calls)
+        assert "web ETA: 14309" not in src
+        r_14309 = next(r for r in runs if r.train_no == "14309")
+        assert r_14309.journey_day == 2
+        assert r_14309.origin_date == "2026-12-17"
+        assert r_14309.eta_crossing_override is None
+        assert r_14309.delay_min == 20
+
+        # 2. Poll at T-45m / T-30m / 10m stale intervals for Day-2 14309 -> NEVER hits webpage
+        for step_min in (10, 20):
+            cur_now = datetime(2026, 12, 18, 10, 20, tzinfo=IST) + timedelta(minutes=step_min)
+            provider.get_corridor_trains(now=cur_now)
+            assert not any("14309" in u for u in web_calls)
+
+        # 3. Direct fetch_whereismytrain_eta on Day-2 train or non-today Day-1 train returns None with 0 HTTP calls
+        assert is_web_crosscheck_eligible(r_14309, cur_now) is False
+        assert fetch_whereismytrain_eta(r_14309, cur_now, cur_now) is None
+
+        # Non-today Day-1 train (e.g., yesterday's 54473 delayed past midnight into 2026-12-19 00:15)
+        after_midnight = datetime(2026, 12, 19, 0, 15, tzinfo=IST)
+        delayed_prev_day1 = next(
+            r for r in build_corridor_runs(now=after_midnight, delays={"2026-12-18:54473": 240}, all_live=False)
+            if r.train_no == "54473" and r.origin_date == "2026-12-18"
+        )
+        assert delayed_prev_day1.journey_day == 1
+        assert is_web_crosscheck_eligible(delayed_prev_day1, after_midnight) is False
+        assert fetch_whereismytrain_eta(delayed_prev_day1, after_midnight, after_midnight) is None
+        assert not any(delayed_prev_day1.train_no in u for u in web_calls)
+
+    # 4. Frontend _next_live_poll_dt ignores stale/unstarted web wakeups for Day-2 trains
+    r_day2_stale = r_14309.model_copy(
+        update={
+            "ntes_last_updated": datetime(2026, 12, 18, 8, 30, tzinfo=IST),
+            "last_checked_at": datetime(2026, 12, 18, 9, 0, tzinfo=IST),
+            "suppress_closure": True,
+        }
+    )
+    st_far = CrossingStatusResponse(
+        crossing=crossing,
+        state=CrossingState.CLEAR_OPEN,
+        confidence=ConfidenceLevel.MEDIUM,
+        evaluated_at=datetime(2026, 12, 18, 9, 30, tzinfo=IST),
+        telemetry_source="irctc.dev direction-aware",
+        upcoming_blocks=[],
+        summary="Clear Open",
+    )
+    assert app_mod._next_live_poll_dt(st_far, runs=[r_day2_stale]) is None

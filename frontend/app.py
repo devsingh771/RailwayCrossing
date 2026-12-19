@@ -63,6 +63,7 @@ from backend.runtime import (
     simulator_provider as _SIMULATOR_PROVIDER,
     tomtom_traffic_provider as _TRAFFIC_PROVIDER,
 )
+from backend.telemetry.whereismytrain_web import is_web_crosscheck_eligible
 from backend.traffic.resolver import fetch_fatak_traffic
 
 RAW_BACKEND_URL = os.getenv("BACKEND_URL", "").strip()
@@ -787,6 +788,8 @@ def _next_live_poll_dt(
 
     if runs:
         for r in runs:
+            if not is_web_crosscheck_eligible(r, now):
+                continue
             if getattr(r, "suppress_closure", False):
                 last_web = getattr(r, "last_web_checked_at", None) or getattr(r, "last_checked_at", None)
                 next_web = (last_web + timedelta(minutes=30)) if last_web is not None else (now + timedelta(seconds=poll_interval_sec))
