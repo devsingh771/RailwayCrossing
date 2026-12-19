@@ -67,6 +67,7 @@ from backend.telemetry.whereismytrain_web import (
 from backend.upstash_store import UpstashJsonStore
 
 MIN_RECHECK_COOLDOWN_SEC = 180
+PRE_CLOSURE_MIN_COOLDOWN_SEC = 120
 LATE_FAR_RECHECK_COOLDOWN_SEC = 300
 PRE_CLOSURE_CHECK_MIN = 18
 COLD_START_GRACE_MIN = 60
@@ -1031,17 +1032,13 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 return False
         return True
 
-    def _apply_stale_web_result(
+    def _apply_web_eta_to_tracker(
         self,
         tracker: _TrainTrackerState,
-        web_res: WebEtaResult | None,
+        web_res: WebEtaResult,
         now: datetime,
-    ) -> bool:
-        """Update stale train ETA from webpage check; return True when webpage ETA was applied."""
-        tracker.last_web_checked_at = now
-        tracker.stale_web_checks += 1
-        if web_res is None:
-            return False
+    ) -> None:
+        """Apply a selected webpage ETA onto `tracker`."""
         web_eta = web_res.eta
         tracker.eta_override = web_eta
         tracker.latest_eta = web_eta
@@ -1056,6 +1053,109 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             tracker.final_check_done = True
         elif web_eta > now and not tracker.passed_anchor:
             tracker.final_check_done = False
+
+    def _apply_stale_web_result(
+        self,
+        tracker: _TrainTrackerState,
+        web_res: WebEtaResult | None,
+        now: datetime,
+    ) -> bool:
+        """Update stale train ETA from webpage check; return True when webpage ETA was applied."""
+        tracker.last_web_checked_at = now
+        tracker.stale_web_checks += 1
+        if web_res is None:
+            return False
+        self._apply_web_eta_to_tracker(tracker, web_res, now)
+        return True
+
+    def _apply_fresh_web_result(
+        self,
+        tracker: _TrainTrackerState,
+        web_res: WebEtaResult | None,
+        now: datetime,
+    ) -> bool:
+        """For fresh NTES, select webpage ETA when it is earlier (closest) or already passed; else keep API ETA."""
+        if web_res is None:
+            return False
+        tracker.last_web_checked_at = now
+        if not (web_res.eta < tracker.latest_eta or (web_res.passed and not tracker.passed_anchor)):
+            return False
+        self._apply_web_eta_to_tracker(tracker, web_res, now)
+        tracker.current_location_label = f"whereismytrain.org.in ({web_res.source_detail})"
+        if not web_res.passed and now >= web_res.eta - timedelta(minutes=self.final_check_min):
+            tracker.locked_until_final = True
+            tracker.final_window_check_done = True
+            if tracker.passed_anchor or now >= web_res.eta - timedelta(minutes=self.flanking_confirm_check_min):
+                tracker.final_check_done = True
+            else:
+                tracker.final_check_done = False
+        return True
+
+    def _should_query_web_early(
+        self,
+        tracker: _TrainTrackerState,
+        lead_min: int,
+        now: datetime,
+    ) -> bool:
+        """Run T-45m / T-30m checks via webpage only (0 API calls) before T-18m / T-20m."""
+        if not self.enable_web_crosscheck:
+            return False
+        if tracker.excluded or tracker.no_live_data or tracker.final_check_done or tracker.passed_anchor:
+            return False
+        if self._should_suppress_closure(tracker, now):
+            return False
+
+        pre_closure_at = tracker.latest_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
+        if now >= pre_closure_at:
+            return False
+
+        last_any_check = max(
+            (dt for dt in (tracker.last_checked_at, tracker.last_web_checked_at) if dt is not None),
+            default=None,
+        )
+        if last_any_check is not None:
+            if abs((now - last_any_check).total_seconds()) < MIN_RECHECK_COOLDOWN_SEC:
+                return False
+
+        lead_30_at = tracker.latest_eta - timedelta(minutes=self.early_check_min)
+        lead_45_at = tracker.latest_eta - timedelta(minutes=self.late_recovery_check_min)
+
+        if tracker.checks_done == 0:
+            return (
+                self.early_check_min > lead_min
+                and now >= lead_30_at
+                and now < tracker.scheduled_eta - timedelta(minutes=lead_min)
+                and (tracker.last_web_checked_at is None or tracker.last_web_checked_at < lead_30_at)
+            )
+
+        early_30m_due = (
+            self.early_check_min > lead_min
+            and now >= lead_30_at
+            and (last_any_check is None or last_any_check < lead_30_at)
+        )
+        early_45m_due = (
+            self.late_recovery_check_min > self.early_check_min
+            and tracker.latest_delay_min > 20
+            and now >= lead_45_at
+            and (last_any_check is None or last_any_check < lead_45_at)
+        )
+        return early_30m_due or early_45m_due
+
+    def _apply_early_web_result(
+        self,
+        tracker: _TrainTrackerState,
+        web_res: WebEtaResult | None,
+        now: datetime,
+    ) -> bool:
+        """Apply T-45m / T-30m web-only check result onto `tracker` (0 API calls)."""
+        tracker.last_web_checked_at = now
+        if web_res is None:
+            return False
+        self._apply_web_eta_to_tracker(tracker, web_res, now)
+        tracker.current_location_label = f"whereismytrain.org.in ({web_res.source_detail})"
+        if not web_res.passed and tracker.latest_delay_min > 3:
+            tracker.locked_until_final = False
+            tracker.final_window_check_done = False
         return True
 
     def _should_query_now(
@@ -1077,8 +1177,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         post_eta_cutoff = tracker.latest_eta + timedelta(minutes=post_eta_min)
         if tracker.checks_done == 0:
             cold_cutoff = tracker.scheduled_eta + timedelta(minutes=COLD_START_GRACE_MIN)
-            initial_lead = max(lead_min, self.early_check_min)
-            return tracker.scheduled_eta - timedelta(minutes=initial_lead) <= now <= cold_cutoff
+            return tracker.scheduled_eta - timedelta(minutes=lead_min) <= now <= cold_cutoff
 
         if now > post_eta_cutoff:
             tracker.final_check_done = True
@@ -1087,40 +1186,24 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         pre_closure_at = tracker.latest_eta - timedelta(minutes=PRE_CLOSURE_CHECK_MIN)
         final_at = tracker.latest_eta - timedelta(minutes=self.final_check_min)
         flanking_at = tracker.latest_eta - timedelta(minutes=self.flanking_confirm_check_min)
-        lead_30_at = tracker.latest_eta - timedelta(minutes=self.early_check_min)
-        lead_45_at = tracker.latest_eta - timedelta(minutes=self.late_recovery_check_min)
+        elapsed_since_last = (
+            abs((now - tracker.last_checked_at).total_seconds())
+            if tracker.last_checked_at is not None
+            else float(MIN_RECHECK_COOLDOWN_SEC)
+        )
         pre_closure_due = (
             tracker.latest_delay_min > 3
             and not tracker.pre_closure_check_done
             and now >= pre_closure_at
-        )
-        early_30m_due = (
-            self.early_check_min > lead_min
-            and now < pre_closure_at
-            and now >= lead_30_at
-            and (tracker.last_checked_at is None or tracker.last_checked_at < lead_30_at)
-        )
-        early_45m_due = (
-            self.late_recovery_check_min > self.early_check_min
-            and tracker.latest_delay_min > 20
-            and now < pre_closure_at
-            and now >= lead_45_at
-            and (tracker.last_checked_at is None or tracker.last_checked_at < lead_45_at)
+            and elapsed_since_last >= PRE_CLOSURE_MIN_COOLDOWN_SEC
         )
 
         if tracker.locked_until_final:
             if pre_closure_due:
                 return True
-            if early_45m_due or early_30m_due:
-                elapsed = (
-                    abs((now - tracker.last_checked_at).total_seconds())
-                    if tracker.last_checked_at is not None
-                    else MIN_RECHECK_COOLDOWN_SEC
-                )
-                return elapsed >= MIN_RECHECK_COOLDOWN_SEC
             if not tracker.final_window_check_done:
-                return now >= final_at
-            return now >= flanking_at
+                return now >= final_at and elapsed_since_last >= MIN_RECHECK_COOLDOWN_SEC
+            return now >= flanking_at and elapsed_since_last >= MIN_RECHECK_COOLDOWN_SEC
 
         if pre_closure_due:
             return True
@@ -1142,12 +1225,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 next_trigger,
                 tracker.earliest_eta - timedelta(minutes=lead_min),
             )
-        if now < next_trigger and not approaching_sched and not early_30m_due and not early_45m_due:
+        if now < next_trigger and not approaching_sched:
             return False
 
         if tracker.last_checked_at is not None:
             elapsed = abs((now - tracker.last_checked_at).total_seconds())
-            if tracker.latest_delay_min > 3 and now < pre_closure_at and not (early_30m_due or early_45m_due):
+            if tracker.latest_delay_min > 3 and now < pre_closure_at:
                 cooldown_sec = LATE_FAR_RECHECK_COOLDOWN_SEC
             else:
                 cooldown_sec = MIN_RECHECK_COOLDOWN_SEC
@@ -1419,12 +1502,17 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 tracker.final_check_done = True
             else:
                 tracker.final_check_done = False
-        elif yet_delay is not None:
-            # Never lock a train that has not departed its origin yet; re-evaluate as delay grows
-            tracker.locked_until_final = False
+        elif tracker.web_eta_verified and ntes_still_unstarted:
+            # Web crosscheck already confirmed departure while irctc.dev remains stuck unstarted;
+            # lock polling until milestone/final checks instead of repeatedly discarding API responses.
+            tracker.locked_until_final = True
             tracker.final_window_check_done = False
         elif tracker.checks_done >= self.max_checks_per_train:
             tracker.locked_until_final = True
+            tracker.final_window_check_done = False
+        elif yet_delay is not None:
+            # Never lock a train that has not departed its origin yet; re-evaluate as delay grows
+            tracker.locked_until_final = False
             tracker.final_window_check_done = False
         elif delay_min > 3:
             # Late trains can recover schedule slack; keep checking until T - final_check_min
@@ -1720,15 +1808,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             for run, tracker, scoped_id in run_entries:
                 if scoped_id in already_queued:
                     continue
-                if self._should_query_web_unstarted(tracker, now) or self._should_query_web_stale(tracker, now):
+                if (
+                    self._should_query_web_unstarted(tracker, now)
+                    or self._should_query_web_stale(tracker, now)
+                    or self._should_query_web_early(tracker, self._lead_minutes(run), now)
+                ):
                     web_only_to_fetch.append((run, tracker, scoped_id))
-
-            stale_sids = {
-                sid
-                for _, tr, sid in to_fetch
-                if self.enable_web_crosscheck
-                and (self._is_stale_ntes(tr, now) or self._should_suppress_closure(tr, now))
-            }
 
         attempted = len(to_fetch)
         attempted_web = len(web_only_to_fetch)
@@ -1741,7 +1826,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
         applied_outcomes: dict[str, str] = {}
         web_results_by_sid: dict[str, WebEtaResult | None] = {}
 
-        if attempted == 1 and attempted_web == 0 and to_fetch[0][2] not in stale_sids:
+        if attempted == 1 and attempted_web == 0 and not self.enable_web_crosscheck:
             run, tracker, sid = to_fetch[0]
             outcome, payload, err = self._fetch_train_payload(run.train_no, resolved_key, run.origin_date)
             fetched_results.append((run, tracker, sid, outcome, payload, err))
@@ -1750,27 +1835,11 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                 applied_outcomes[sid] = res
                 if res == "ok":
                     succeeded += 1
-                    need_followup = self.enable_web_crosscheck and (
-                        self._is_stale_ntes(tracker, now)
-                        or self._should_suppress_closure(tracker, now)
-                    )
-                    sched_eta_for_web = tracker.scheduled_eta
-                else:
-                    need_followup = False
-                    sched_eta_for_web = tracker.scheduled_eta
-                    if res == "no_live_data":
-                        no_data_trains.append(run.train_no)
-            if need_followup:
-                web_results_by_sid[sid] = fetch_whereismytrain_eta(
-                    run,
-                    sched_eta_for_web,
-                    now,
-                    timeout_sec=self.web_timeout_sec,
-                    nonstop_mud_to_fatak_min=self.nonstop_mud_to_fatak_min,
-                    nonstop_muz_to_fatak_min=self.nonstop_muz_to_fatak_min,
-                )
+                elif res == "no_live_data":
+                    no_data_trains.append(run.train_no)
         elif attempted >= 1 or attempted_web >= 1:
-            total_workers = min(8, attempted + len(stale_sids) + attempted_web)
+            web_calls_for_api = attempted if self.enable_web_crosscheck else 0
+            total_workers = min(8, attempted + web_calls_for_api + attempted_web)
             with ThreadPoolExecutor(max_workers=max(1, total_workers)) as pool:
                 api_fut_map = {
                     pool.submit(self._fetch_train_payload, run.train_no, resolved_key, run.origin_date): (
@@ -1780,19 +1849,22 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     )
                     for run, tracker, sid in to_fetch
                 }
-                stale_web_futs = {
-                    sid: pool.submit(
-                        fetch_whereismytrain_eta,
-                        run,
-                        tracker.scheduled_eta,
-                        now,
-                        timeout_sec=self.web_timeout_sec,
-                        nonstop_mud_to_fatak_min=self.nonstop_mud_to_fatak_min,
-                        nonstop_muz_to_fatak_min=self.nonstop_muz_to_fatak_min,
-                    )
-                    for run, tracker, sid in to_fetch
-                    if sid in stale_sids
-                }
+                simultaneous_web_futs = (
+                    {
+                        sid: pool.submit(
+                            fetch_whereismytrain_eta,
+                            run,
+                            tracker.scheduled_eta,
+                            now,
+                            timeout_sec=self.web_timeout_sec,
+                            nonstop_mud_to_fatak_min=self.nonstop_mud_to_fatak_min,
+                            nonstop_muz_to_fatak_min=self.nonstop_muz_to_fatak_min,
+                        )
+                        for run, tracker, sid in to_fetch
+                    }
+                    if self.enable_web_crosscheck
+                    else {}
+                )
                 web_only_futs = [
                     (
                         run,
@@ -1810,9 +1882,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     )
                     for run, tracker, sid in web_only_to_fetch
                 ]
-                followup_web_futs: dict[str, object] = {}
 
-                # Apply each API response as soon as it finishes and start follow-up web checks immediately
                 for api_fut in as_completed(api_fut_map):
                     run, tracker, sid = api_fut_map[api_fut]
                     outcome, payload, err = api_fut.result()
@@ -1822,31 +1892,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                         applied_outcomes[sid] = res
                         if res == "ok":
                             succeeded += 1
-                            if (
-                                sid not in stale_sids
-                                and self.enable_web_crosscheck
-                                and (
-                                    self._is_stale_ntes(tracker, now)
-                                    or self._should_suppress_closure(tracker, now)
-                                )
-                            ):
-                                followup_web_futs[sid] = pool.submit(
-                                    fetch_whereismytrain_eta,
-                                    run,
-                                    tracker.scheduled_eta,
-                                    now,
-                                    timeout_sec=self.web_timeout_sec,
-                                    nonstop_mud_to_fatak_min=self.nonstop_mud_to_fatak_min,
-                                    nonstop_muz_to_fatak_min=self.nonstop_muz_to_fatak_min,
-                                )
                         elif res == "no_live_data":
                             no_data_trains.append(run.train_no)
 
-                for sid, web_fut in stale_web_futs.items():
+                for sid, web_fut in simultaneous_web_futs.items():
                     if applied_outcomes.get(sid) == "ok":
                         web_results_by_sid[sid] = web_fut.result()
-                for sid, web_fut in followup_web_futs.items():
-                    web_results_by_sid[sid] = web_fut.result()
                 for run, tracker, sid, web_fut in web_only_futs:
                     web_only_results.append((run, tracker, sid, web_fut.result()))
 
@@ -1865,9 +1916,12 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                     else:
                         web_unstarted_checked_trains.append(run.train_no)
                     continue
-                if web_res is None or not self._is_stale_ntes(tracker, now):
+                if web_res is None:
                     continue
-                if self._apply_stale_web_result(tracker, web_res, now):
+                if self._is_stale_ntes(tracker, now):
+                    if self._apply_stale_web_result(tracker, web_res, now):
+                        web_eta_used_trains.append(run.train_no)
+                elif self._apply_fresh_web_result(tracker, web_res, now):
                     web_eta_used_trains.append(run.train_no)
 
             for run, tracker, sid, web_res in web_only_results:
@@ -1876,7 +1930,10 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                         web_eta_used_trains.append(run.train_no)
                     else:
                         web_unstarted_checked_trains.append(run.train_no)
-                elif self._apply_stale_web_result(tracker, web_res, now):
+                elif self._is_stale_ntes(tracker, now):
+                    if self._apply_stale_web_result(tracker, web_res, now):
+                        web_eta_used_trains.append(run.train_no)
+                elif self._apply_early_web_result(tracker, web_res, now):
                     web_eta_used_trains.append(run.train_no)
 
             api_reachable = succeeded > 0 or len(no_data_trains) > 0
@@ -1906,7 +1963,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
             for run, tracker, scoped_id in run_entries:
                 if tracker.excluded or tracker.no_live_data:
                     excluded_scoped_ids.add(scoped_id)
-                elif tracker.checks_done > 0 or tracker.web_eta_verified:
+                elif tracker.checks_done > 0 or tracker.web_eta_verified or tracker.eta_override is not None:
                     known_delays[scoped_id] = tracker.latest_delay_min
                     live_scoped_ids.add(scoped_id)
                     tracker_by_id[scoped_id] = tracker
@@ -2029,7 +2086,7 @@ class LiveApiTelemetryProvider(TelemetryProvider):
                         continue
                     if tracker.excluded or tracker.no_live_data:
                         excluded_scoped_ids.add(scoped_id)
-                    elif tracker.checks_done > 0 or tracker.web_eta_verified:
+                    elif tracker.checks_done > 0 or tracker.web_eta_verified or tracker.eta_override is not None:
                         known_delays[scoped_id] = tracker.latest_delay_min
                         live_scoped_ids.add(scoped_id)
                         tracker_by_id[scoped_id] = tracker
